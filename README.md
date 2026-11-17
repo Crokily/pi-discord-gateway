@@ -11,6 +11,12 @@
   <img src="https://img.shields.io/badge/platform-linux%20%7C%20macos%20%7C%20windows-blue" alt="platform">
 </p>
 
+> **Looking for more? Meet [Pots](https://pots.sh), Piscord's bigger sibling.**
+>
+> Pots ([pi-durable-bot](https://github.com/Crokily/pi-durable-bot)) comes from the same author and is also built on pi. It joins your chat as an AI coworker: it reads every channel you give it, decides for itself what is its job, and does the work on its own computer. It works in Discord, Slack, Telegram and more, with any model.
+>
+> **Try Pots:** `npm install -g pi-durable-bot` · [pots.sh](https://pots.sh) · [GitHub](https://github.com/Crokily/pi-durable-bot)
+
 A lightweight Discord gateway for [pi coding agent](https://github.com/badlogic/pi-mono). SQLite-backed queue, per-channel session isolation, crash recovery, abort support. One command to set up, runs as a daemon, and keeps task and delivery state across restarts.
 
 **Latest release: 2.1.0.** Requires Node.js ≥22.19.0 and pi ≥0.83.0 <0.86.0. See [upgrade and recovery](#task-recovery-and-delivery) before updating from 1.x, and [Changelog](./CHANGELOG.md) for details.
