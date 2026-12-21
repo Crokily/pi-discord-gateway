@@ -98,6 +98,12 @@ function buildConfigSource(): Record<string, string> {
   };
 }
 
+/** Re-read the single trusted ID even for already-open modals and buttons. */
+export function isDiscordOwner(id: string): boolean {
+  const owner = buildConfigSource().DISCORD_OWNER_ID?.trim();
+  return owner === id && /^[1-9]\d{16,19}$/.test(owner);
+}
+
 function loadEnvFile(filePath: string): Record<string, string> {
   try {
     return parse(readFileSync(filePath, 'utf8'));

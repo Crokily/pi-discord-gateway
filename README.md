@@ -100,6 +100,7 @@ The gateway registers a global `/pi` command on Discord:
 
 | Subcommand          | Description                                                                             |
 | ------------------- | --------------------------------------------------------------------------------------- |
+| `/pi secret`        | Save a secret file on the gateway host (owner only)                                     |
 | `/pi status`        | Show model, thinking, working directory, session info, token usage                      |
 | `/pi model`         | Set the channel's model (autocomplete from pi's available models)                       |
 | `/pi reset-model`   | Clear the channel's model override                                                      |
@@ -111,6 +112,14 @@ The gateway registers a global `/pi` command on Discord:
 | `/pi webhook-clear` | Disable monitoring and delete this channel's managed webhook                            |
 
 `/pi model` reads the catalog from the configured `PI_BIN`, so it stays in sync when pi adds or removes models. It also honors pi's `enabledModels` setting (configured through `/scoped-models`), including model order and glob patterns. If no scope is configured, it shows all available models.
+
+### Saving a secret file
+
+Set `DISCORD_OWNER_ID` to **one trusted Discord user ID**. This grants file write and replacement privileges anywhere the gateway account can write. Missing or invalid IDs disable the command. The gateway checks the configured ID on every command, submission and button click. Roles and server ownership do not grant access.
+
+Run `/pi secret` in a trusted registered channel or DM. In the modal, enter an absolute POSIX file path or `~/` path on the gateway host, then paste the value. The field is not masked and Discord handles the submission. The gateway writes the received UTF-8 text exactly, including whitespace and line breaks. It creates private directories (`0700`) and files (`0600`), rejects symlink targets and requires private confirmation before replacing a regular file. Use a trusted local directory without symlink components. The gateway writes and closes a private (`0600`) temporary file in the same directory, then rechecks the destination before atomically replacing a confirmed file. A write failure leaves the original intact, removes the temporary file and skips agent notification. A process crash can leave a private temporary file behind.
+
+Status is ephemeral. Opening another modal invalidates the previous request. The modal expires after five minutes; overwrite confirmation keeps the value only in memory for up to 60 seconds. The gateway queues only the absolute path and an instruction not to display the contents. **Keep secrets out of the path:** the path can appear in history and monitoring. The instruction does not sandbox the agent or prevent other processes running under the same account from reading the file.
 
 ### Per-channel activity webhooks
 
@@ -218,6 +227,7 @@ Most users won't need to edit this file directly — `piscord setup` generates i
 
 | Variable                           | Default                         | Description                                                                |
 | ---------------------------------- | ------------------------------- | -------------------------------------------------------------------------- |
+| `DISCORD_OWNER_ID`                 | _(disabled)_                    | Single trusted Discord user ID for `/pi secret`                            |
 | `DISCORD_BOT_TOKEN`                | _(required)_                    | Discord bot token                                                          |
 | `PI_BIN`                           | `pi`                            | Path to pi binary                                                          |
 | `PI_MODEL`                         | _(none)_                        | Default model override                                                     |
