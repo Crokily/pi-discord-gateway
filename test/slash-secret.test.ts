@@ -2,7 +2,9 @@ import {
   existsSync,
   linkSync,
   mkdtempSync,
+  readdirSync,
   readFileSync,
+  writeSync,
   realpathSync,
   rmSync,
   statSync,
@@ -17,6 +19,11 @@ import { afterEach, beforeEach, expect, it, vi } from 'vitest';
 import * as db from '../src/db.js';
 import { handleInteraction } from '../src/discord/client.js';
 import { logger } from '../src/logger.js';
+
+vi.mock('node:fs', async (importOriginal) => {
+  const fs = await importOriginal<typeof import('node:fs')>();
+  return { ...fs, writeFileSync: vi.fn(fs.writeFileSync) };
+});
 
 const owner = '123456789012345678';
 const other = '123456789012345679';
@@ -121,6 +128,38 @@ it('confirms privately once, rechecks access and replaces without exposing throu
   expect(readFileSync(join(root, 'alias'), 'utf8')).toBe('before');
   expect(statSync(path).mode & 0o777).toBe(0o600);
   expect(enqueue).toHaveBeenCalledOnce();
+});
+it('preserves the original, cleans up and skips notification on a partial write failure', async () => {
+  const path = join(root, 'old');
+  writeFileSync(path, 'before');
+  const confirm = button(await submit(path));
+  let partial = false;
+  vi.mocked(writeFileSync).mockImplementationOnce((fd) => {
+    if (typeof fd !== 'number') throw new Error('Expected file descriptor');
+    partial = writeSync(fd, 'synthetic-canary') > 0;
+    throw new Error(secret);
+  });
+  const reply = await send(confirm);
+  expect(partial).toBe(true);
+  expect(reply.flags).toBe(MessageFlags.Ephemeral);
+  expect(reply.content).toMatch(/failed/);
+  expect(readFileSync(path, 'utf8')).toBe('before');
+  expect(readdirSync(root)).toEqual(['old']);
+  expect(enqueue).not.toHaveBeenCalled();
+});
+it('rechecks the confirmed version after writing the private temporary file', async () => {
+  const path = join(root, 'old');
+  writeFileSync(path, 'before');
+  const confirm = button(await submit(path));
+  vi.mocked(writeFileSync).mockImplementationOnce((fd) => {
+    if (typeof fd !== 'number') throw new Error('Expected file descriptor');
+    writeSync(fd, secret);
+    writeFileSync(path, 'concurrent edit');
+  });
+  expect((await send(confirm)).content).toMatch(/failed/);
+  expect(readFileSync(path, 'utf8')).toBe('concurrent edit');
+  expect(readdirSync(root)).toEqual(['old']);
+  expect(enqueue).not.toHaveBeenCalled();
 });
 it('rejects cancelled, expired and changed destinations', async () => {
   vi.useFakeTimers();

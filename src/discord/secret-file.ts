@@ -2,6 +2,7 @@ import { randomUUID } from 'node:crypto';
 import {
   closeSync,
   fchmodSync,
+  linkSync,
   lstatSync,
   mkdirSync,
   openSync,
@@ -49,21 +50,25 @@ export function inspectTarget(path: string): string | undefined {
 
 export function writeSecret(path: string, value: string, expected?: string): void {
   if (inspectTarget(path) !== expected) throw new Error('Target changed');
-  // Replace rather than truncate: existing readers and hard links must not
-  // gain access. Only an empty inode may exist under the temporary name.
-  const fresh = expected ? join(dirname(path), `.secret-${randomUUID()}`) : path;
+  const fresh = join(dirname(path), `.secret-${randomUUID()}`);
   const fd = openSync(fresh, 'wx', 0o600);
-  let installed = !expected;
+  let renamed = false;
   try {
-    fchmodSync(fd, 0o600);
-    if (expected) {
-      if (inspectTarget(path) !== expected) throw new Error('Target changed');
-      renameSync(fresh, path);
-      installed = true;
+    try {
+      fchmodSync(fd, 0o600);
+      writeFileSync(fd, value, 'utf8');
+    } finally {
+      closeSync(fd);
     }
-    writeFileSync(fd, value, 'utf8');
+    if (inspectTarget(path) !== expected) throw new Error('Target changed');
+    if (expected) {
+      renameSync(fresh, path);
+      renamed = true;
+    } else {
+      // Unlike rename, link cannot overwrite a file created after the check.
+      linkSync(fresh, path);
+    }
   } finally {
-    closeSync(fd);
-    if (!installed) unlinkSync(fresh);
+    if (!renamed) unlinkSync(fresh);
   }
 }
