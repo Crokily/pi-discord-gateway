@@ -33,6 +33,7 @@ import {
   type AttachmentMeta,
 } from './attachments.js';
 import { handleAutocomplete, handleChatCommand, registerGlobalCommands } from './slash-commands.js';
+import { handleSecretInteraction, SECRET_PREFIX } from './secret.js';
 import { safeDiscordErrorMetadata } from './webhook-monitor.js';
 
 let client: Client | null = null;
@@ -113,6 +114,13 @@ export async function handleInteraction(interaction: Interaction): Promise<void>
     );
   }
   try {
+    if (
+      (interaction.isButton() || interaction.isModalSubmit()) &&
+      interaction.customId.startsWith(SECRET_PREFIX)
+    ) {
+      await handleSecretInteraction(interaction);
+      return;
+    }
     if (interaction.isButton() && interaction.customId.startsWith(SUPERVISOR_BUTTON_PREFIX)) {
       await handleSupervisorButton(interaction);
       return;

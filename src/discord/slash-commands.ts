@@ -85,10 +85,14 @@ import {
   retireWebhookTrace,
   safeDiscordErrorMetadata,
 } from './webhook-monitor.js';
+import { openSecretModal } from './secret.js';
 
 const PI_COMMAND = new SlashCommandBuilder()
   .setName('pi')
   .setDescription('Inspect or change pi model settings for this channel')
+  .addSubcommand((sub) =>
+    sub.setName('secret').setDescription('Save a secret to a private file (owner only)'),
+  )
   .addSubcommand((sub) =>
     sub
       .setName('status')
@@ -267,6 +271,11 @@ export async function handleAutocomplete(interaction: AutocompleteInteraction): 
 export async function handleChatCommand(interaction: ChatInputCommandInteraction): Promise<void> {
   if (interaction.commandName !== 'pi') return;
 
+  // A modal must be the initial response. Preserve ACK-before-parsing for all other commands.
+  if (interaction.options.data?.[0]?.name === 'secret') {
+    await openSecretModal(interaction, ensureManagedChannel);
+    return;
+  }
   startChatCommandAck(interaction);
   const subcommand = interaction.options.getSubcommand();
   const isWebhookCommand = subcommand === 'webhook' || subcommand === 'webhook-clear';
