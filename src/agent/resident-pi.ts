@@ -24,6 +24,7 @@ import { tmpdir } from 'node:os';
 import { dirname, join } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { config } from '../config.js';
+import type { AgentResult } from '../types.js';
 import { logger } from '../logger.js';
 import { resolveChannelSessionDir } from '../session/path.js';
 import type { PiHostLaunch } from './pi-host.js';
@@ -57,7 +58,7 @@ export interface ResidentSnapshot {
   lastSeq: number;
   connection: Record<string, unknown>;
   /** Present while a Gateway request (queue row) is in flight on this Pi. */
-  request?: { queue: unknown };
+  request?: { queue: unknown; settledResult?: AgentResult };
   steering: Array<{ message: string; rowids: number[]; native?: NativeSteer }>;
 }
 

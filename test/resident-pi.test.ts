@@ -521,7 +521,56 @@ it('retains ordinary steering and delivered progress across a crash before ACK',
   }
 }, 30000);
 
-it.each(['buffered', 'after settlement'])(
+async function crashAfterRestoredReply(root: string) {
+  const owner = spawn(
+    process.execPath,
+    [
+      '--import',
+      'tsx',
+      '--input-type=module',
+      '-e',
+      `
+    import { appendFileSync, writeFileSync } from 'node:fs';
+    import { join } from 'node:path';
+    import { resumeResidentAgent } from './src/agent/invoke.ts';
+    import { readResidentRecord } from './src/agent/resident-pi.ts';
+    const root = process.env.PI_CWD;
+    const record = readResidentRecord('resident');
+    const queue = record.snapshot.request.queue;
+    const deliver = text => appendFileSync(join(root,'deliveries'), text);
+    const fail = () => process.exit(1);
+    const result = resumeResidentAgent('resident', record, {
+      connectionDelivery: { onAssistantMessage: deliver, onError: fail },
+      snapshotRequest: () => queue,
+      onAssistantMessage: text => {
+        deliver(text);
+        queue.lastAttemptedText = text;
+        queue.lastDeliverySucceeded = true;
+      },
+      steeringConsumed: fail,
+    });
+    writeFileSync(join(root,'release'),'1');
+    await result;
+    fail();
+  `,
+    ],
+    { stdio: ['ignore', 'ignore', 'inherit'] },
+  );
+  try {
+    await vi.waitFor(
+      () => expect(readLines(join(root, 'deliveries'))).toEqual(['reply(slow) from pi-fixture']),
+      { timeout: 5000 },
+    );
+    await new Promise((resolve) => setTimeout(resolve, 300));
+    const exited = once(owner, 'exit');
+    expect(owner.kill('SIGKILL')).toBe(true);
+    await exited;
+  } finally {
+    if (!owner.killed) owner.kill('SIGKILL');
+  }
+}
+
+it.each(['buffered', 'after settlement', 'crash', 'forced handover'])(
   'requeues an ordinary decline ahead of later rows across restart (%s)',
   async (timing) => {
     const root = newRoot();
@@ -559,12 +608,22 @@ it.each(['buffered', 'after settlement'])(
       gateway.db.closeDb();
       if (timing === 'buffered') {
         await bufferSteerAck(root);
+      } else if (timing === 'crash') {
+        await crashAfterRestoredReply(root);
+        expect(snapshot()?.request).toMatchObject({
+          settledResult: { ok: true, text: 'reply(slow) from pi-fixture' },
+          queue: {
+            rowid: 1,
+            lastAttemptedText: 'reply(slow) from pi-fixture',
+            lastDeliverySucceeded: true,
+          },
+        });
       }
       gateway = await bootGateway();
       gateway.queue.startProcessingLoop();
       if (timing === 'buffered') {
         await vi.waitFor(() => expect(gateway.db.getQueuedMessage(2)?.status).toBe('pending'));
-      } else {
+      } else if (timing !== 'crash') {
         writeFileSync(join(root, 'release'), '1');
         await vi.waitFor(() => expect(mocks.send).toHaveBeenCalledTimes(1));
         // The replayed request cannot finalize the steer or admit the next row yet.
@@ -572,10 +631,20 @@ it.each(['buffered', 'after settlement'])(
         expect(gateway.db.getQueuedMessage(1)?.status).toBe('processing');
         expect(gateway.db.getQueuedMessage(2)?.status).toBe('processing');
         expect(snapshot()?.request).toBeDefined();
+        if (timing === 'forced handover') {
+          await gateway.queue.stopProcessingLoop({ timeoutMs: 0 });
+          expect(gateway.db.getQueuedMessage(1)?.status).toBe('processing');
+          expect(gateway.db.getQueuedMessage(2)?.status).toBe('processing');
+          gateway.db.closeDb();
+          await bufferSteerAck(root);
+          gateway = await bootGateway();
+          gateway.queue.startProcessingLoop();
+        }
       }
       expect(gateway.db.getQueuedMessage(3)?.status).toBe('pending');
       expect(commands()).toHaveLength(2);
-      writeFileSync(join(root, timing === 'buffered' ? 'release' : 'ack-steer'), '1');
+      if (timing !== 'forced handover')
+        writeFileSync(join(root, timing === 'buffered' ? 'release' : 'ack-steer'), '1');
       await vi.waitFor(
         () =>
           expect([1, 2, 3].map((id) => gateway.db.getQueuedMessage(id)?.status)).toEqual([
@@ -590,6 +659,14 @@ it.each(['buffered', 'after settlement'])(
         ['steer', 'decline'],
         ['prompt', 'decline'],
         ['prompt', 'later'],
+      ]);
+      expect([
+        ...readLines(join(root, 'deliveries')),
+        ...mocks.send.mock.calls.map(([, text]) => text),
+      ]).toEqual([
+        'reply(slow) from pi-fixture',
+        'reply(decline) from pi-fixture',
+        'reply(later) from pi-fixture',
       ]);
     } finally {
       gateway.queue.abortChannelTask(channel.jid);
