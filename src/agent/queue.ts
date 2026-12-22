@@ -137,8 +137,22 @@ interface ResumableResident {
 function findResumableResidents(): ResumableResident[] {
   const residents: ResumableResident[] = [];
   for (const channel of getAllChannels()) {
-    const record = readResumableResident(channel.folder);
+    const record = readResumableResident(channel.folder, (lost) => {
+      for (const steer of lost.snapshot?.steering ?? []) {
+        if (steer.native)
+          failNativeSteeringRows(
+            steer.rowids.filter((id) => getQueuedMessage(id)?.status === 'processing'),
+          );
+      }
+    });
     if (!record) continue;
+    // A DB commit may precede the next file checkpoint. Never overwrite a
+    // terminal row or reapply a previously committed decline.
+    if (record.snapshot && !record.snapshot.request) {
+      record.snapshot.steering = record.snapshot.steering.filter((steer) =>
+        steer.rowids.every((id) => getQueuedMessage(id)?.status === 'processing'),
+      );
+    }
     const request = (record.snapshot?.request?.queue ?? undefined) as
       ResidentRequestState | undefined;
     const steeringRows = (record.snapshot?.steering ?? []).flatMap((steer) => steer.rowids);
@@ -163,6 +177,7 @@ function resumeResident(resident: ResumableResident): void {
       connectionDelivery: connectionDeliveryFor(jid),
       steeringConsumed: (rowids) => markSteeringRowsConsumed(jid, rowids),
       steeringUnconsumed: failNativeSteeringRows,
+      steeringDeclined: requeueMessages,
     });
     logger.info({ jid, hostPid: record.hostPid }, 'Resident Pi reattached (idle)');
     return;
@@ -237,6 +252,7 @@ function dispatch(): void {
     if (steeringTasksByChannel.has(jid)) continue;
     const folder = config.piRpcPersistent && getChannel(jid)?.folder;
     const nativeRunId = folder && nativeSteeringRunId(folder);
+    if (nativeRunId === null) continue;
     if (nativeRunId) {
       dispatchSteeringMessage(jid, nativeRunId);
       continue;

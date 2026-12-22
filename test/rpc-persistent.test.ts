@@ -36,7 +36,12 @@ import { appendFileSync, existsSync, mkdirSync, writeFileSync } from 'node:fs';
 import { join } from 'node:path';
 const root = ${JSON.stringify(root)};
 const supervisorRoot = process.env.PI_SUBAGENTS_TEMP_ROOT || root;
-const send = value => process.stdout.write(JSON.stringify(value) + '\\n');
+let batch;
+const send = value => {
+ const line = JSON.stringify(value) + '\\n';
+ if (batch !== undefined) batch += line;
+ else process.stdout.write(line);
+};
 const text = value => send({type:'message_end',message:{role:'assistant',content:[{type:'text',text:value}],stopReason:'stop'}});
 const settle = () => send({type:'agent_settled',runId:'fixture-run'});
 const answer = command => {
@@ -93,6 +98,8 @@ process.stdin.on('data', chunk => {
  while ((i = buffer.indexOf('\\n')) !== -1) {
   const c = JSON.parse(buffer.slice(0,i)); buffer = buffer.slice(i+1);
   appendFileSync(join(root,'commands'), JSON.stringify(c) + '\\n');
+  // Force ACK, consumption and settlement into the same stdout write.
+  if(c.type === 'prompt' && c.message === 'sent') batch = '';
   if(c.type === 'steer' && c.message === 'disconnect-steer') { process.exit(9); return; }
   send({type:'response',id:c.id,command:c.type,success:true,data:{capabilities:{guardedSteer:1},accepted:true,sessionId:'owned-session',pendingMessageCount:existsSync(join(root,'pending')) ? 1 : 0}});
   if(c.type === 'steer') {
@@ -118,6 +125,7 @@ process.stdin.on('data', chunk => {
    continue;
   }
   answer(c);
+  if(batch !== undefined) { process.stdout.write(batch); batch = undefined; }
   if(c.message === 'child') {
    const child = spawn(process.execPath, ['-e', 'setTimeout(()=>process.stdout.write("child done"),250)']);
    child.stdout.on('data', chunk => {

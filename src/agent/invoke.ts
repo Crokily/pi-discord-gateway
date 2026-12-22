@@ -23,6 +23,7 @@ import {
   ResidentPiProcess,
   startResidentPi,
   writeResidentRecord,
+  type NativeSteer,
   type ResidentPiRecord,
   type ResidentSnapshot,
 } from './resident-pi.js';
@@ -62,6 +63,8 @@ interface RpcResponse {
 }
 
 interface PendingSteeringMessage {
+  native?: NativeSteer;
+  cancelRestoredAck?: () => void;
   message: string;
   consumed: boolean;
   onUnconsumed?: () => void;
@@ -108,7 +111,7 @@ interface ActiveRpcInvocation {
   request?: (prompt: string, opts?: InvokeOptions) => Promise<AgentResult>;
   stop?: () => Promise<void>;
   closing?: boolean;
-  nativeRunId?: () => string | undefined;
+  nativeRunId?: () => string | null | undefined;
   trackSteering?: (processing: Promise<void>) => void;
   sendCommand: (command: Record<string, unknown>) => Promise<RpcResponse>;
   sendSteer: (message: string, opts?: SteeringOptions) => Promise<boolean>;
@@ -211,10 +214,14 @@ export function getResidentPiBin(channelFolder: string): string | undefined {
 }
 
 /** Resident Pi left by a previous Gateway process, if it is still running. */
-export function readResumableResident(channelFolder: string): ResidentPiRecord | undefined {
+export function readResumableResident(
+  channelFolder: string,
+  onLost?: (record: ResidentPiRecord) => void,
+): ResidentPiRecord | undefined {
   const record = readResidentRecord(channelFolder);
   if (!record) return undefined;
   if (isResidentAlive(record)) return record;
+  onLost?.(record);
   removeResidentRecord(channelFolder);
   if (record.supervisorTempRoot)
     rmSync(record.supervisorTempRoot, { recursive: true, force: true });
@@ -232,6 +239,7 @@ export function resumeResidentAgent(
     connectionDelivery: ConnectionDelivery;
     steeringConsumed: (rowids: number[]) => void;
     steeringUnconsumed?: (rowids: number[]) => void;
+    steeringDeclined?: (rowids: number[]) => void;
   },
 ): Promise<AgentResult> {
   return new Promise<AgentResult>((resolve) => {
@@ -252,6 +260,7 @@ export function resumeResidentAgent(
         snapshot: record.snapshot,
         steeringConsumed: opts.steeringConsumed,
         steeringUnconsumed: opts.steeringUnconsumed,
+        steeringDeclined: opts.steeringDeclined,
       },
     });
   });
@@ -284,7 +293,8 @@ interface SteeringOptions {
   rowids?: number[];
 }
 
-export function nativeSteeringRunId(channelFolder: string): string | undefined {
+/** null holds FIFO admission while a previous Gateway's guarded ACK is unresolved. */
+export function nativeSteeringRunId(channelFolder: string): string | null | undefined {
   return activeRpcInvocations.get(channelFolder)?.nativeRunId?.();
 }
 
@@ -445,6 +455,7 @@ interface RpcConnectionSetup {
     snapshot?: ResidentSnapshot;
     steeringConsumed: (rowids: number[]) => void;
     steeringUnconsumed?: (rowids: number[]) => void;
+    steeringDeclined?: (rowids: number[]) => void;
   };
 }
 
@@ -468,6 +479,7 @@ function runRpcConnection(setup: RpcConnectionSetup): void {
     const resident = proc instanceof ResidentPiProcess ? proc : undefined;
     let requestResolve: ((result: AgentResult) => void) | undefined = resolve;
     let detaching = false;
+    let handedOver = false;
     let reloadRequested = false;
     let checkpointTimer: NodeJS.Timeout | undefined;
     let deliveriesInFlight = 0;
@@ -526,12 +538,24 @@ function runRpcConnection(setup: RpcConnectionSetup): void {
     let consumptionChain = Promise.resolve();
     let settingsNotice: string | undefined;
 
-    const sendCommand = (command: Record<string, unknown>): Promise<RpcResponse> => {
+    const sendCommand = (
+      command: Record<string, unknown>,
+      nativeRequest?: PendingSteeringMessage,
+    ): Promise<RpcResponse> => {
       if (!proc.stdin.writable || proc.stdin.destroyed) {
         return Promise.reject(new Error('Pi RPC stdin is closed'));
       }
 
       const id = `piscord-${++commandSequence}`;
+      if (nativeRequest && resident) {
+        nativeRequest.native = {
+          commandId: id,
+          runId: String(command.expectedRunId),
+          deadline: Date.now() + RPC_COMMAND_TIMEOUT_MS,
+        };
+        // No await between the atomic ownership checkpoint and the guarded write.
+        if (!writeCheckpoint()) throw new Error('Cannot persist resident steering ownership');
+      }
       return new Promise<RpcResponse>((resolveCommand, rejectCommand) => {
         let timer: NodeJS.Timeout | undefined;
         let compactionDeadline: number | undefined;
@@ -587,6 +611,11 @@ function runRpcConnection(setup: RpcConnectionSetup): void {
       message: string,
       { onConsumed, rowids, nativeRunId, onUnconsumed }: SteeringOptions = {},
     ): Promise<boolean> => {
+      // Never advance the host replay cursor over an outstanding Discord/DB delivery.
+      if (nativeRunId && resident) {
+        while (deliveriesInFlight || consumptionsInFlight)
+          await Promise.all([deliveryChain, consumptionChain]);
+      }
       // Steering has priority over follow-ups in Pi. Do not let it become
       // the user event that identifies a still-unconsumed initial prompt.
       if (
@@ -610,11 +639,14 @@ function runRpcConnection(setup: RpcConnectionSetup): void {
       pendingSteeringMessages.push(request);
 
       try {
-        const response = await sendCommand({
-          type: 'steer',
-          message,
-          ...(persistent ? { expectedRunId: nativeRunId ?? requestRunId } : {}),
-        });
+        const response = await sendCommand(
+          {
+            type: 'steer',
+            message,
+            ...(persistent ? { expectedRunId: nativeRunId ?? requestRunId } : {}),
+          },
+          nativeRunId ? request : undefined,
+        );
         if (!response.success) {
           removePendingSteering(request);
           throw new Error(response.error || 'Pi rejected the steering message');
@@ -632,6 +664,7 @@ function runRpcConnection(setup: RpcConnectionSetup): void {
           }
           if (data?.accepted !== true)
             throw new Error('Pi returned an invalid guarded steering acknowledgement');
+          if (request.native) request.native.accepted = true;
           noticeUnappliedSettings();
         }
         // Consumption is authoritative even if settlement raced the response.
@@ -644,6 +677,8 @@ function runRpcConnection(setup: RpcConnectionSetup): void {
       } catch (error) {
         removePendingSteering(request);
         if (persistent && request.consumed) return true;
+        // Forced handover saved this outstanding command for the next Gateway.
+        if (handedOver && request.native) return true;
         // In persistent mode false means definitely unsent. A lost response
         // after writing is uncertain even if the connection has since closed.
         if (!persistent && activeRpcInvocations.get(channelFolder) !== activeInvocation)
@@ -832,15 +867,17 @@ function runRpcConnection(setup: RpcConnectionSetup): void {
     };
 
     if (persistent) {
-      activeInvocation.nativeRunId = () =>
-        guardedSteer &&
-        runActive &&
-        !requestResolve &&
-        !detaching &&
-        !reloadRequested &&
-        !activeInvocation.closing
+      activeInvocation.nativeRunId = () => {
+        if (pendingSteeringMessages.some((request) => request.cancelRestoredAck)) return null;
+        return guardedSteer &&
+          runActive &&
+          !requestResolve &&
+          !detaching &&
+          !reloadRequested &&
+          !activeInvocation.closing
           ? currentRunId
           : undefined;
+      };
       activeInvocation.trackSteering = (processing) => {
         if ((!requestResolve || steeringClosed) && !activeInvocation.nativeRunId?.()) return;
         steeringProcessing.add(processing);
@@ -948,17 +985,22 @@ function runRpcConnection(setup: RpcConnectionSetup): void {
           : {}),
         steering: pendingSteeringMessages
           .filter((request) => request.rowids?.length)
-          .map((request) => ({ message: request.message, rowids: request.rowids! })),
+          .map((request) => ({
+            message: request.message,
+            rowids: request.rowids!,
+            native: request.native,
+          })),
       };
     }
 
-    function writeCheckpoint(): void {
-      if (!resident || finished) return;
+    function writeCheckpoint(): boolean {
+      if (!resident || finished) return false;
       const record = readResidentRecord(channelFolder);
-      if (!record || record.hostPid !== resident.hostPid) return;
+      if (!record || record.hostPid !== resident.hostPid) return false;
       const snapshot = captureSnapshot();
       writeResidentRecord(channelFolder, { ...record, snapshot });
       resident.ack(snapshot.lastSeq);
+      return true;
     }
 
     /** Persist only at points where every delivery for processed lines is done. */
@@ -967,7 +1009,8 @@ function runRpcConnection(setup: RpcConnectionSetup): void {
       checkpointTimer = setTimeout(() => {
         checkpointTimer = undefined;
         if (detaching || finished) return;
-        if (deliveriesInFlight > 0 || consumptionsInFlight > 0) scheduleCheckpoint();
+        if (deliveriesInFlight || consumptionsInFlight || steeringProcessing.size)
+          scheduleCheckpoint();
         else writeCheckpoint();
       }, 200);
       checkpointTimer.unref();
@@ -1003,7 +1046,8 @@ function runRpcConnection(setup: RpcConnectionSetup): void {
         opts = undefined;
       }
       for (const steer of restore.snapshot?.steering ?? []) {
-        pendingSteeringMessages.push({
+        const request: PendingSteeringMessage = {
+          native: steer.native,
           message: steer.message,
           consumed: false,
           rowids: steer.rowids,
@@ -1011,7 +1055,48 @@ function runRpcConnection(setup: RpcConnectionSetup): void {
           onUnconsumed: !requestResolve
             ? () => restore.steeringUnconsumed?.(steer.rowids)
             : undefined,
-        });
+        };
+        pendingSteeringMessages.push(request);
+        if (steer.native && !steer.native.accepted) {
+          // Rebind only the response listener. The host may already have sent this
+          // command to Pi; neither an absent response nor a timeout permits replay.
+          const { commandId, deadline } = steer.native;
+          const complete = (response?: RpcResponse) => {
+            request.cancelRestoredAck?.();
+            if (request.consumed || handedOver) return;
+            const data =
+              response?.command === 'steer' && response.success === true
+                ? (response.data as { accepted?: boolean; reason?: string } | undefined)
+                : undefined;
+            if (data?.accepted === true && runActive && currentRunId === steer.native?.runId) {
+              request.native!.accepted = true;
+            } else {
+              if (data?.accepted === false && data.reason === 'run_not_accepting')
+                restore.steeringDeclined?.(steer.rowids);
+              else request.onUnconsumed?.();
+              removePendingSteering(request);
+            }
+            scheduleCheckpoint();
+          };
+          const timer = setTimeout(complete, Math.max(0, deadline - Date.now()));
+          request.cancelRestoredAck = () => {
+            clearTimeout(timer);
+            pendingCommands.delete(commandId);
+            request.cancelRestoredAck = undefined;
+          };
+          pendingCommands.set(commandId, {
+            resolve: complete,
+            reject: () => complete(),
+            setCompacting: () => {},
+          });
+        } else if (
+          !requestResolve &&
+          (!runActive || (steer.native && currentRunId !== steer.native.runId))
+        ) {
+          request.onUnconsumed?.();
+          removePendingSteering(request);
+          scheduleCheckpoint();
+        }
       }
       logger.info(
         {
@@ -1057,6 +1142,7 @@ function runRpcConnection(setup: RpcConnectionSetup): void {
       if (checkpointTimer) clearTimeout(checkpointTimer);
       checkpointTimer = undefined;
       writeCheckpoint();
+      handedOver = true;
       finished = true;
       if (legacySettleTimer) clearTimeout(legacySettleTimer);
       unregister();
@@ -1077,19 +1163,25 @@ function runRpcConnection(setup: RpcConnectionSetup): void {
     // Native runs have no request finalizer. Let late ACKs/declines commit before
     // failing accepted rows for which Pi never reported consumption.
     const finalizeNativeSteering = () => {
-      const pending = pendingSteeringMessages.filter((request) => request.onUnconsumed);
+      // Restored commands have their own response-or-timeout finalizer.
+      const pending = pendingSteeringMessages.filter(
+        (request) => request.onUnconsumed && !request.cancelRestoredAck,
+      );
       if (!pending.length) return;
-      void Promise.allSettled([...steeringProcessing]).then(() => {
+      const finalization = Promise.allSettled([...steeringProcessing]).then(() => {
+        if (handedOver) return;
         for (const request of pending) {
           if (!pendingSteeringMessages.includes(request)) continue;
-          removePendingSteering(request);
           request.onUnconsumed!();
+          removePendingSteering(request);
         }
       });
+      steeringProcessing.add(finalization);
+      void finalization.finally(() => steeringProcessing.delete(finalization));
     };
 
     const unregister = () => {
-      if (!detaching) finalizeNativeSteering();
+      if (!handedOver) finalizeNativeSteering();
       if (activeRpcInvocations.get(channelFolder) === activeInvocation) {
         activeRpcInvocations.delete(channelFolder);
       }
@@ -1102,13 +1194,18 @@ function runRpcConnection(setup: RpcConnectionSetup): void {
       if (legacySettleTimer) clearTimeout(legacySettleTimer);
       if (checkpointTimer) clearTimeout(checkpointTimer);
       unregister();
-      if (resident?.piExited) {
-        // Keep the host (and its record) reattachable until this exit is fully handled.
-        void Promise.all([deliveryChain, consumptionChain, requestRowSettled]).then(() => {
+      if (resident) {
+        // Keep ownership durable until exit rejection and steering DB commits drain.
+        void Promise.all([
+          deliveryChain,
+          consumptionChain,
+          requestRowSettled,
+          ...steeringProcessing,
+        ]).then(() => {
           removeResidentRecord(channelFolder, resident.hostPid);
-          resident.ackExit();
+          if (resident.piExited) resident.ackExit();
         });
-      } else if (resident) removeResidentRecord(channelFolder, resident.hostPid);
+      }
       rmSync(supervisorTempRoot, { recursive: true, force: true });
       for (const pending of pendingCommands.values()) {
         pending.reject(new Error('Pi RPC process exited before responding'));
@@ -1222,6 +1319,7 @@ function runRpcConnection(setup: RpcConnectionSetup): void {
       const markSteeringConsumed = (userText: string) => {
         const request = pendingSteeringMessages.find((candidate) => candidate.message === userText);
         if (!request) return false;
+        request.cancelRestoredAck?.();
         request.consumed = true;
         removePendingSteering(request);
         if (request.onConsumed) {
@@ -1247,6 +1345,9 @@ function runRpcConnection(setup: RpcConnectionSetup): void {
         // queue; concurrent extension sendUserMessage is outside this contract.
         if (!initialPromptObserved && (persistent ? promptSubmitted : userText === prompt)) {
           initialPromptObserved = true;
+          // ACK and settlement can arrive in one stdout chunk. Consumption proves
+          // admission before the async ACK handler loses the request callbacks.
+          if (persistent) noticeUnappliedSettings();
           opts?.onInputConsumed?.();
           requestRunId = currentRunId;
           if (persistent) resetOutput();

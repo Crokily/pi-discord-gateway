@@ -115,6 +115,14 @@ process.stdin.on('data', (chunk) => {
       );
       continue;
     }
+    if (command.type === 'steer') {
+      waitFor('ack-steer', () => {
+        if (command.message.includes('consume')) send({type:'steering_consumed', message:command.message});
+        const data = command.message.includes('decline') ? {accepted:false, reason:'run_not_accepting'} : {accepted:true};
+        send({type:'response', id:command.id, command:'steer', success:true, data});
+      });
+      continue;
+    }
     if (command.type === 'set_runtime_settings') {
       model = { provider: command.provider, id: command.modelId };
       revision++;
@@ -386,7 +394,13 @@ it('Pi exits while the Gateway hands over: the next Gateway still delivers its r
   await vi.waitFor(() => expect(mocks.send).toHaveBeenCalledTimes(1), { timeout: 10_000 });
   const hostPid = trackHost(channel.folder, sessionsDir);
   const piPid = Number(readLines(join(root, 'starts'))[0].split(':')[1]);
+  // Background settings RPCs can delay the pause. Synchronize on the actual
+  // hand-over boundary rather than assuming stopProcessingLoop pauses inline.
+  const { ResidentPiProcess } = await import('../src/agent/resident-pi.js');
+  const pause = vi.spyOn(ResidentPiProcess.prototype, 'pause');
   const stopping = first.queue.stopProcessingLoop({ timeoutMs: 5000 });
+  await vi.waitFor(() => expect(pause).toHaveBeenCalledTimes(1));
+  pause.mockRestore();
 
   // Pi finishes and exits while the hand-over waits for that delivery.
   writeFileSync(join(root, 'release'), '1');
@@ -424,6 +438,107 @@ it('Pi exits while the Gateway hands over: the next Gateway still delivers its r
     reader.close();
   }
 }, 30_000);
+
+it.each(['consume', 'decline', 'accepted', 'timeout'])(
+  'recovers a native steer across restart before ACK (%s)',
+  async (outcome) => {
+    const root = newRoot();
+    setupEnv(root, writeFixturePi(root, 'pi-fixture'));
+    let gateway = await bootGateway();
+    const { ResidentPiProcess, readResidentRecord, writeResidentRecord } =
+      await import('../src/agent/resident-pi.js');
+    const snapshot = () => readResidentRecord(channel.folder)?.snapshot;
+    const send = ResidentPiProcess.prototype.send;
+    let atWrite: ReturnType<typeof snapshot>;
+    const spy = vi.spyOn(ResidentPiProcess.prototype, 'send').mockImplementation(function (
+      this: InstanceType<typeof ResidentPiProcess>,
+      data,
+      callback,
+    ) {
+      if (data.includes('"type":"steer"')) atWrite = snapshot();
+      send.call(this, data, callback);
+    });
+    gateway.db.registerChannel(channel);
+    gateway.queue.startProcessingLoop();
+    const enqueue = (content: string) =>
+      gateway.db.enqueueMessage({
+        channelJid: channel.jid,
+        sender: 'user',
+        senderName: 'User',
+        content,
+        timestamp: new Date().toISOString(),
+      });
+    const commands = () => readLines(join(root, 'commands')).map((line) => JSON.parse(line));
+    const steers = () => commands().filter((c) => c.type === 'steer');
+    try {
+      enqueue('park');
+      await vi.waitFor(() => expect(gateway.db.getQueuedMessage(1)?.status).toBe('done'), {
+        timeout: 10000,
+      });
+      trackHost(channel.folder, join(root, 'sessions'));
+      writeFileSync(join(root, 'continue'), '1');
+      await vi.waitFor(() =>
+        expect(gateway.invoke.nativeSteeringRunId(channel.folder)).toBe('run-2'),
+      );
+      enqueue(outcome);
+      await vi.waitFor(() => expect(steers()).toHaveLength(1));
+      expect(atWrite?.steering).toMatchObject([
+        { rowids: [2], native: { commandId: steers()[0].id, runId: 'run-2' } },
+      ]);
+      if (outcome !== 'consume') {
+        writeFileSync(join(root, 'release'), '1');
+        await vi.waitFor(() => expect(mocks.send).toHaveBeenCalledTimes(1));
+        // Cross the normal checkpoint interval while the late ACK is held.
+        await new Promise((resolve) => setTimeout(resolve, 350));
+        expect(snapshot()?.lastSeq).toBe(atWrite?.lastSeq);
+      }
+      await gateway.queue.stopProcessingLoop({ timeoutMs: 0 });
+      expect(snapshot()?.steering).toEqual(atWrite?.steering);
+      expect(snapshot()?.connection.runActive).toBe(outcome === 'consume');
+      expect(gateway.db.getQueuedMessage(2)?.status).toBe('processing');
+      gateway.db.closeDb();
+      if (outcome === 'consume') {
+        // Recover from the exact on-disk image at stdin.write, with consumption
+        // and the ACK buffered by the host while no Gateway is attached.
+        const record = readResidentRecord(channel.folder)!;
+        writeResidentRecord(channel.folder, { ...record, snapshot: atWrite });
+        writeFileSync(join(root, 'ack-steer'), '1');
+        await vi.waitFor(() => expect(existsSync(join(root, 'ack-steer'))).toBe(false));
+      } else if (outcome === 'timeout') {
+        const record = readResidentRecord(channel.folder)!;
+        record.snapshot!.steering[0].native!.deadline = Date.now() - 1;
+        writeResidentRecord(channel.folder, record);
+      }
+      gateway = await bootGateway();
+      gateway.queue.startProcessingLoop();
+      if (outcome === 'accepted' || outcome === 'decline') {
+        await new Promise((resolve) => setTimeout(resolve, 250));
+        expect(gateway.db.getQueuedMessage(2)?.status).toBe('processing');
+        writeFileSync(join(root, 'ack-steer'), '1');
+      }
+      await vi.waitFor(
+        () =>
+          expect(gateway.db.getQueuedMessage(2)?.status).toBe(
+            outcome === 'accepted' || outcome === 'timeout' ? 'failed' : 'done',
+          ),
+        { timeout: 5000 },
+      );
+      await vi.waitFor(() => expect(snapshot()?.steering).toEqual([]));
+      expect(steers()).toHaveLength(1);
+      expect(commands().filter((c) => c.type === 'prompt')).toHaveLength(
+        outcome === 'decline' ? 2 : 1,
+      );
+      expect(readLines(join(root, 'starts'))).toHaveLength(1);
+    } finally {
+      spy.mockRestore();
+      gateway.queue.abortChannelTask(channel.jid);
+      await gateway.invoke.shutdownResidentAgents();
+      await gateway.queue.stopProcessingLoop({ timeoutMs: 1000 });
+      gateway.db.closeDb();
+    }
+  },
+  30000,
+);
 
 it('/pi reload waits for a running async continuation; new messages wait for the next Pi', async () => {
   const root = newRoot();

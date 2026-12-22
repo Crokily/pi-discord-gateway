@@ -45,12 +45,20 @@ export interface ResidentPiRecord {
   snapshot?: ResidentSnapshot;
 }
 
+/** Written before stdin; an absent ACK is uncertain, never permission to resend. */
+export interface NativeSteer {
+  commandId: string;
+  runId: string;
+  deadline: number;
+  accepted?: boolean;
+}
+
 export interface ResidentSnapshot {
   lastSeq: number;
   connection: Record<string, unknown>;
   /** Present while a Gateway request (queue row) is in flight on this Pi. */
   request?: { queue: unknown };
-  steering: Array<{ message: string; rowids: number[] }>;
+  steering: Array<{ message: string; rowids: number[]; native?: NativeSteer }>;
 }
 
 export function residentRecordPath(channelFolder: string): string {
