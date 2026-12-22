@@ -120,6 +120,8 @@ process.stdin.on('data', (chunk) => {
     if (command.type === 'steer') {
       if (command.message.includes('held-progress'))
         send({ type: 'extension_ui_request', method: 'notify', message: '[agy-progress] still working' });
+      if (command.message.includes('early') || (command.message.includes('identical') && command.expectedRunId === 'run-3'))
+        send({type:'steering_consumed', message:command.message});
       waitFor('ack-steer', () => {
         if (command.message.includes('expired')) send({type:'padding', text:'x'.repeat(512 * 1024)});
         if (command.message.includes('consume')) send({type:'steering_consumed', message:command.message});
@@ -678,78 +680,170 @@ it.each(['buffered', 'after settlement', 'crash', 'forced handover'])(
   30000,
 );
 
-it('does not redeliver a native reply after SIGKILL with a durable outstanding ACK', async () => {
-  const root = newRoot();
-  setupEnv(root, writeFixturePi(root, 'pi-fixture'));
-  const gateway = await bootGateway();
-  const { readResidentRecord } = await import('../src/agent/resident-pi.js');
-  gateway.db.registerChannel(channel);
-  gateway.db.enqueueMessage({
-    channelJid: channel.jid,
-    sender: 'user',
-    senderName: 'User',
-    content: 'held',
-    timestamp: new Date().toISOString(),
-  });
-  expect(gateway.db.claimMessages([1])).toBe(true);
-  // Kill the actual connection owner, without any pause, detach, or final checkpoint.
-  const owner = spawn(
-    process.execPath,
-    [
-      '--import',
-      'tsx',
-      '--input-type=module',
-      '-e',
-      `
+it.each(['native held', 'native consumed', 'ordinary consumed'])(
+  'does not redeliver after settlement and SIGKILL before ACK (%s)',
+  async (scenario) => {
+    const ordinary = scenario.startsWith('ordinary');
+    const consumed = scenario.endsWith('consumed');
+    const reply = ordinary ? 'reply(slow) from pi-fixture' : 'continued from pi-fixture';
+    const root = newRoot();
+    setupEnv(root, writeFixturePi(root, 'pi-fixture'));
+    const gateway = await bootGateway();
+    const { readResidentRecord } = await import('../src/agent/resident-pi.js');
+    gateway.db.registerChannel(channel);
+    gateway.db.enqueueMessage({
+      channelJid: channel.jid,
+      sender: 'user',
+      senderName: 'User',
+      content: 'held',
+      timestamp: new Date().toISOString(),
+    });
+    expect(gateway.db.claimMessages([1])).toBe(true);
+    // Kill the actual connection owner, without any pause, detach, or final checkpoint.
+    const owner = spawn(
+      process.execPath,
+      [
+        '--import',
+        'tsx',
+        '--input-type=module',
+        '-e',
+        `
     import { appendFileSync, writeFileSync } from 'node:fs';
     import { join } from 'node:path';
     import { setTimeout } from 'node:timers/promises';
     import { invokeAgent, nativeSteeringRunId, steerActiveAgent } from './src/agent/invoke.ts';
     const root = process.env.PI_CWD;
-    await invokeAgent('resident','park',{connectionDelivery:{
-      onAssistantMessage: text => appendFileSync(join(root,'deliveries'), text),
-      onError: error => { throw new Error(error); },
-    }});
-    writeFileSync(join(root,'continue'),'1');
-    while (!nativeSteeringRunId('resident')) await setTimeout(10);
-    await steerActiveAgent('resident','held',{nativeRunId:'run-2',rowids:[1],onUnconsumed:()=>{}});
-  `,
-    ],
-    { stdio: ['ignore', 'ignore', 'inherit'] },
-  );
-  try {
-    await vi.waitFor(
-      () =>
-        expect(
-          readLines(join(root, 'commands')).some((line) => JSON.parse(line).type === 'steer'),
-        ).toBe(true),
-      { timeout: 10000 },
-    );
-    trackHost(channel.folder, join(root, 'sessions'));
-    writeFileSync(join(root, 'release'), '1');
-    await vi.waitFor(() =>
-      expect(readLines(join(root, 'deliveries'))).toEqual(['continued from pi-fixture']),
-    );
-    await vi.waitFor(() =>
-      expect(readResidentRecord(channel.folder)?.snapshot).toMatchObject({
-        connection: { runActive: false, lastDeliveredText: 'continued from pi-fixture' },
-        steering: [{ rowids: [1], native: { commandId: expect.any(String) } }],
-      }),
-    );
-    const exited = once(owner, 'exit');
-    owner.kill('SIGKILL');
-    await exited;
-    gateway.queue.startProcessingLoop();
-    writeFileSync(join(root, 'ack-steer'), '1');
-    await vi.waitFor(() => expect(gateway.db.getQueuedMessage(1)?.status).toBe('failed'), {
-      timeout: 5000,
+    import { initDb, markMessagesDone } from './src/db.ts';
+    initDb();
+    const ordinary = ${ordinary};
+    const deliver = text => appendFileSync(join(root,'deliveries'), text);
+    let ready;
+    const started = new Promise(resolve => { ready = resolve; });
+    const result = invokeAgent('resident',ordinary ? 'slow' : 'park',{
+      onInputConsumed: ready,
+      onAssistantMessage: deliver,
+      connectionDelivery: {
+        onAssistantMessage: deliver,
+        onError: error => { throw new Error(error); },
+      },
     });
-    expect(mocks.send).not.toHaveBeenCalled();
-    expect(
-      readLines(join(root, 'commands')).filter((line) => JSON.parse(line).type === 'steer'),
-    ).toHaveLength(1);
+    if (ordinary) await started;
+    else {
+      await result;
+      writeFileSync(join(root,'continue'),'1');
+      while (!nativeSteeringRunId('resident')) await setTimeout(10);
+    }
+    await steerActiveAgent('resident',${consumed} ? 'early' : 'held',{
+      ...(!ordinary && {nativeRunId:'run-2',onUnconsumed:()=>{}}),
+      rowids:[1], onConsumed:()=>markMessagesDone([1]),
+    });
+    writeFileSync(join(root,'resolved'),'1');
+  `,
+      ],
+      { stdio: ['ignore', 'ignore', 'inherit'] },
+    );
+    try {
+      await vi.waitFor(
+        () =>
+          expect(
+            readLines(join(root, 'commands')).some((line) => JSON.parse(line).type === 'steer'),
+          ).toBe(true),
+        { timeout: 10000 },
+      );
+      trackHost(channel.folder, join(root, 'sessions'));
+      if (consumed)
+        await vi.waitFor(() => expect(gateway.db.getQueuedMessage(1)?.status).toBe('done'));
+      writeFileSync(join(root, 'release'), '1');
+      await vi.waitFor(() => expect(readLines(join(root, 'deliveries'))).toEqual([reply]));
+      await vi.waitFor(() =>
+        expect(readResidentRecord(channel.folder)?.snapshot).toMatchObject({
+          connection: { runActive: false, lastDeliveredText: reply },
+          steering: consumed ? [] : [{ rowids: [1], native: { commandId: expect.any(String) } }],
+        }),
+      );
+      if (consumed) expect(existsSync(join(root, 'resolved'))).toBe(true);
+      const exited = once(owner, 'exit');
+      owner.kill('SIGKILL');
+      await exited;
+      gateway.queue.startProcessingLoop();
+      writeFileSync(join(root, 'ack-steer'), '1');
+      await vi.waitFor(
+        () => expect(gateway.db.getQueuedMessage(1)?.status).toBe(consumed ? 'done' : 'failed'),
+        {
+          timeout: 5000,
+        },
+      );
+      gateway.db.enqueueMessage({
+        channelJid: channel.jid,
+        sender: 'user',
+        senderName: 'User',
+        content: 'next',
+        timestamp: new Date().toISOString(),
+      });
+      await vi.waitFor(() => expect(gateway.db.getQueuedMessage(2)?.status).toBe('done'), {
+        timeout: 5000,
+      });
+      expect(mocks.send.mock.calls.map(([, text]) => text)).toEqual([
+        'reply(next) from pi-fixture',
+      ]);
+      expect(gateway.db.getQueuedMessage(1)?.status).toBe(consumed ? 'done' : 'failed');
+      expect(
+        readLines(join(root, 'commands')).filter((line) => JSON.parse(line).type === 'steer'),
+      ).toHaveLength(1);
+    } finally {
+      if (!owner.killed) owner.kill('SIGKILL');
+      await gateway.invoke.shutdownResidentAgents();
+      await gateway.queue.stopProcessingLoop({ timeoutMs: 1000 });
+      gateway.db.closeDb();
+    }
+  },
+  30000,
+);
+
+it('retires an unconsumed ordinary steer before identical native text on a later run', async () => {
+  const root = newRoot();
+  setupEnv(root, writeFixturePi(root, 'pi-fixture'));
+  const gateway = await bootGateway();
+  const { readResidentRecord } = await import('../src/agent/resident-pi.js');
+  const snapshot = () => readResidentRecord(channel.folder)?.snapshot;
+  gateway.db.registerChannel(channel);
+  gateway.queue.startProcessingLoop();
+  const enqueue = (content: string) =>
+    gateway.db.enqueueMessage({
+      channelJid: channel.jid,
+      sender: 'user',
+      senderName: 'User',
+      content,
+      timestamp: new Date().toISOString(),
+    });
+  try {
+    enqueue('slow');
+    await vi.waitFor(() => expect(snapshot()?.connection.initialPromptObserved).toBe(true), {
+      timeout: 10000,
+    });
+    trackHost(channel.folder, join(root, 'sessions'));
+    enqueue('identical');
+    writeFileSync(join(root, 'ack-steer'), '1');
+    await vi.waitFor(() => expect(snapshot()?.steering[0]?.native?.accepted).toBe(true));
+    writeFileSync(join(root, 'release'), '1');
+    await vi.waitFor(() => expect(gateway.db.getQueuedMessage(2)?.status).toBe('failed'));
+    enqueue('park');
+    await vi.waitFor(() => expect(gateway.db.getQueuedMessage(3)?.status).toBe('done'));
+    writeFileSync(join(root, 'continue'), '1');
+    await vi.waitFor(() =>
+      expect(gateway.invoke.nativeSteeringRunId(channel.folder)).toBe('run-3'),
+    );
+    enqueue('identical');
+    await vi.waitFor(() => expect(gateway.db.getQueuedMessage(4)?.status).toBe('done'));
+    expect(gateway.db.getQueuedMessage(2)?.status).toBe('failed');
+    const steers = readLines(join(root, 'commands'))
+      .map((line) => JSON.parse(line))
+      .filter((c) => c.type === 'steer');
+    expect(steers.map((c) => c.message)).toEqual([steers[0].message, steers[0].message]);
+    writeFileSync(join(root, 'ack-steer'), '1');
+    writeFileSync(join(root, 'release'), '1');
+    await vi.waitFor(() => expect(snapshot()?.steering).toEqual([]));
   } finally {
-    if (!owner.killed) owner.kill('SIGKILL');
     await gateway.invoke.shutdownResidentAgents();
     await gateway.queue.stopProcessingLoop({ timeoutMs: 1000 });
     gateway.db.closeDb();

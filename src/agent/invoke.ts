@@ -65,6 +65,8 @@ interface RpcResponse {
 interface PendingSteeringMessage {
   native?: NativeSteer;
   cancelRestoredAck?: () => void;
+  resolveConsumed?: () => void;
+  requestOwned: boolean;
   message: string;
   consumed: boolean;
   onUnconsumed?: () => void;
@@ -603,6 +605,22 @@ function runRpcConnection(setup: RpcConnectionSetup): void {
             rejectCommand(error);
           },
         });
+        if (persistent && steerRequest) {
+          // Consumption is an authoritative acceptance. Release the live ACK waiter
+          // and its timer; a later transport response has no remaining owner.
+          steerRequest.resolveConsumed = () => {
+            const pending = pendingCommands.get(id);
+            if (!pending) return;
+            pendingCommands.delete(id);
+            pending.resolve({
+              type: 'response',
+              id,
+              command: 'steer',
+              success: true,
+              data: { accepted: true },
+            });
+          };
+        }
         proc.stdin.write(`${JSON.stringify({ ...command, id })}\n`, (error) => {
           if (!error) return;
           clearTimeout(timer);
@@ -641,6 +659,7 @@ function runRpcConnection(setup: RpcConnectionSetup): void {
         return false;
       const request: PendingSteeringMessage = {
         message,
+        requestOwned: !nativeRunId,
         consumed: false,
         onConsumed,
         rowids,
@@ -1083,6 +1102,7 @@ function runRpcConnection(setup: RpcConnectionSetup): void {
         const request: PendingSteeringMessage = {
           native: steer.native,
           message: steer.message,
+          requestOwned: Boolean(requestResolve),
           consumed: false,
           rowids: steer.rowids,
           onConsumed: () => restore.steeringConsumed(steer.rowids),
@@ -1402,6 +1422,7 @@ function runRpcConnection(setup: RpcConnectionSetup): void {
               consumptionsInFlight--;
             });
         }
+        request.resolveConsumed?.();
         return true;
       };
 
@@ -1593,6 +1614,11 @@ function runRpcConnection(setup: RpcConnectionSetup): void {
         .then(() => Promise.all([deliveryChain, consumptionChain]))
         .then(() => {
           if (settlingRequest !== owner) return;
+          // The queue finalizes these unconsumed rows with this request. They
+          // must never match identical text in a later autonomous run.
+          for (const request of pendingSteeringMessages.filter((entry) => entry.requestOwned)) {
+            removePendingSteering(request);
+          }
           settlingRequest = undefined;
           owner.done(result);
           maybeReload();
