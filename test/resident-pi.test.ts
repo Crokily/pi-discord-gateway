@@ -116,7 +116,10 @@ process.stdin.on('data', (chunk) => {
       continue;
     }
     if (command.type === 'steer') {
+      if (command.message.includes('held-progress'))
+        send({ type: 'extension_ui_request', method: 'notify', message: '[agy-progress] still working' });
       waitFor('ack-steer', () => {
+        if (command.message.includes('expired')) send({type:'padding', text:'x'.repeat(512 * 1024)});
         if (command.message.includes('consume')) send({type:'steering_consumed', message:command.message});
         const data = command.message.includes('decline') ? {accepted:false, reason:'run_not_accepting'} : {accepted:true};
         send({type:'response', id:command.id, command:'steer', success:true, data});
@@ -439,7 +442,66 @@ it('Pi exits while the Gateway hands over: the next Gateway still delivers its r
   }
 }, 30_000);
 
-it.each(['consume', 'decline', 'accepted', 'timeout'])(
+it('retains ordinary steering and delivered progress across a crash before ACK', async () => {
+  const root = newRoot();
+  setupEnv(root, writeFixturePi(root, 'pi-fixture'));
+  let gateway = await bootGateway();
+  const { readResidentRecord, writeResidentRecord } = await import('../src/agent/resident-pi.js');
+  const record = () => readResidentRecord(channel.folder)!;
+  const enqueue = (content: string) =>
+    gateway.db.enqueueMessage({
+      channelJid: channel.jid,
+      sender: 'user',
+      senderName: 'User',
+      content,
+      timestamp: new Date().toISOString(),
+    });
+  gateway.db.registerChannel(channel);
+  gateway.queue.startProcessingLoop();
+  try {
+    enqueue('slow');
+    await vi.waitFor(
+      () => expect(record()?.snapshot?.connection.initialPromptObserved).toBe(true),
+      { timeout: 10000 },
+    );
+    trackHost(channel.folder, join(root, 'sessions'));
+    enqueue('consume held-progress');
+    await vi.waitFor(() => expect(mocks.send).toHaveBeenCalledTimes(1));
+    await vi.waitFor(() =>
+      expect(record().snapshot?.connection.lastAgyProgressText).toBe('still working'),
+    );
+    // Recover the periodic checkpoint, not the final graceful handover image.
+    const crash = record();
+    expect(crash.snapshot?.steering).toMatchObject([{ rowids: [2] }]);
+    await gateway.queue.stopProcessingLoop({ timeoutMs: 0 });
+    gateway.db.closeDb();
+    writeResidentRecord(channel.folder, crash);
+    gateway = await bootGateway();
+    gateway.queue.startProcessingLoop();
+    writeFileSync(join(root, 'ack-steer'), '1');
+    await vi.waitFor(() => expect(gateway.db.getQueuedMessage(2)?.status).toBe('done'), {
+      timeout: 5000,
+    });
+    writeFileSync(join(root, 'release'), '1');
+    await vi.waitFor(() => expect(gateway.db.getQueuedMessage(1)?.status).toBe('done'));
+    const commands = readLines(join(root, 'commands')).map((line) => JSON.parse(line).type);
+    expect(commands.filter((type) => type === 'steer' || type === 'prompt')).toEqual([
+      'prompt',
+      'steer',
+    ]);
+    expect(mocks.send.mock.calls.map(([, text]) => text)).toEqual([
+      'still working',
+      'reply(slow) from pi-fixture',
+    ]);
+  } finally {
+    gateway.queue.abortChannelTask(channel.jid);
+    await gateway.invoke.shutdownResidentAgents();
+    await gateway.queue.stopProcessingLoop({ timeoutMs: 1000 });
+    gateway.db.closeDb();
+  }
+}, 30000);
+
+it.each(['consume', 'decline', 'accepted', 'timeout', 'expired consume', 'expired decline'])(
   'recovers a native steer across restart before ACK (%s)',
   async (outcome) => {
     const root = newRoot();
@@ -485,7 +547,7 @@ it.each(['consume', 'decline', 'accepted', 'timeout'])(
       expect(atWrite?.steering).toMatchObject([
         { rowids: [2], native: { commandId: steers()[0].id, runId: 'run-2' } },
       ]);
-      if (outcome !== 'consume') {
+      if (!outcome.includes('consume')) {
         writeFileSync(join(root, 'release'), '1');
         await vi.waitFor(() => expect(mocks.send).toHaveBeenCalledTimes(1));
         // Cross the normal checkpoint interval while the late ACK is held.
@@ -494,17 +556,20 @@ it.each(['consume', 'decline', 'accepted', 'timeout'])(
       }
       await gateway.queue.stopProcessingLoop({ timeoutMs: 0 });
       expect(snapshot()?.steering).toEqual(atWrite?.steering);
-      expect(snapshot()?.connection.runActive).toBe(outcome === 'consume');
+      expect(snapshot()?.connection.runActive).toBe(outcome.includes('consume'));
       expect(gateway.db.getQueuedMessage(2)?.status).toBe('processing');
       gateway.db.closeDb();
-      if (outcome === 'consume') {
+      if (outcome.includes('consume')) {
         // Recover from the exact on-disk image at stdin.write, with consumption
         // and the ACK buffered by the host while no Gateway is attached.
         const record = readResidentRecord(channel.folder)!;
         writeResidentRecord(channel.folder, { ...record, snapshot: atWrite });
+      }
+      if (outcome.includes('consume') || outcome === 'expired decline') {
         writeFileSync(join(root, 'ack-steer'), '1');
         await vi.waitFor(() => expect(existsSync(join(root, 'ack-steer'))).toBe(false));
-      } else if (outcome === 'timeout') {
+      }
+      if (outcome === 'timeout' || outcome.startsWith('expired')) {
         const record = readResidentRecord(channel.folder)!;
         record.snapshot!.steering[0].native!.deadline = Date.now() - 1;
         writeResidentRecord(channel.folder, record);
@@ -526,7 +591,7 @@ it.each(['consume', 'decline', 'accepted', 'timeout'])(
       await vi.waitFor(() => expect(snapshot()?.steering).toEqual([]));
       expect(steers()).toHaveLength(1);
       expect(commands().filter((c) => c.type === 'prompt')).toHaveLength(
-        outcome === 'decline' ? 2 : 1,
+        outcome.includes('decline') ? 2 : 1,
       );
       expect(readLines(join(root, 'starts'))).toHaveLength(1);
     } finally {

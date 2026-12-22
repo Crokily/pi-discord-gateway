@@ -540,19 +540,20 @@ function runRpcConnection(setup: RpcConnectionSetup): void {
 
     const sendCommand = (
       command: Record<string, unknown>,
-      nativeRequest?: PendingSteeringMessage,
+      steerRequest?: PendingSteeringMessage,
     ): Promise<RpcResponse> => {
       if (!proc.stdin.writable || proc.stdin.destroyed) {
         return Promise.reject(new Error('Pi RPC stdin is closed'));
       }
 
       const id = `piscord-${++commandSequence}`;
-      if (nativeRequest && resident) {
-        nativeRequest.native = {
-          commandId: id,
-          runId: String(command.expectedRunId),
-          deadline: Date.now() + RPC_COMMAND_TIMEOUT_MS,
-        };
+      if (steerRequest && resident) {
+        if (!requestResolve)
+          steerRequest.native = {
+            commandId: id,
+            runId: String(command.expectedRunId),
+            deadline: Date.now() + RPC_COMMAND_TIMEOUT_MS,
+          };
         // No await between the atomic ownership checkpoint and the guarded write.
         if (!writeCheckpoint()) throw new Error('Cannot persist resident steering ownership');
       }
@@ -612,7 +613,7 @@ function runRpcConnection(setup: RpcConnectionSetup): void {
       { onConsumed, rowids, nativeRunId, onUnconsumed }: SteeringOptions = {},
     ): Promise<boolean> => {
       // Never advance the host replay cursor over an outstanding Discord/DB delivery.
-      if (nativeRunId && resident) {
+      if (resident) {
         while (deliveriesInFlight || consumptionsInFlight)
           await Promise.all([deliveryChain, consumptionChain]);
       }
@@ -645,7 +646,7 @@ function runRpcConnection(setup: RpcConnectionSetup): void {
             message,
             ...(persistent ? { expectedRunId: nativeRunId ?? requestRunId } : {}),
           },
-          nativeRunId ? request : undefined,
+          request,
         );
         if (!response.success) {
           removePendingSteering(request);
@@ -678,7 +679,7 @@ function runRpcConnection(setup: RpcConnectionSetup): void {
         removePendingSteering(request);
         if (persistent && request.consumed) return true;
         // Forced handover saved this outstanding command for the next Gateway.
-        if (handedOver && request.native) return true;
+        if (handedOver && resident) return true;
         // In persistent mode false means definitely unsent. A lost response
         // after writing is uncertain even if the connection has since closed.
         if (!persistent && activeRpcInvocations.get(channelFolder) !== activeInvocation)
@@ -1009,7 +1010,13 @@ function runRpcConnection(setup: RpcConnectionSetup): void {
       checkpointTimer = setTimeout(() => {
         checkpointTimer = undefined;
         if (detaching || finished) return;
-        if (deliveriesInFlight || consumptionsInFlight || steeringProcessing.size)
+        // A live request owns its steers through settlement. Only hold the
+        // cursor for standalone steering or while the request is settling.
+        if (
+          deliveriesInFlight ||
+          consumptionsInFlight ||
+          (!requestResolve && steeringProcessing.size)
+        )
           scheduleCheckpoint();
         else writeCheckpoint();
       }, 200);
@@ -1078,8 +1085,23 @@ function runRpcConnection(setup: RpcConnectionSetup): void {
             }
             scheduleCheckpoint();
           };
-          const timer = setTimeout(complete, Math.max(0, deadline - Date.now()));
+          // Even an expired deadline must yield to the entire buffered tail,
+          // which may span multiple socket reads after the attach handshake.
+          let timer: NodeJS.Timeout | undefined;
+          const armTimeout = () => {
+            if (request.cancelRestoredAck)
+              timer = setTimeout(complete, Math.max(0, deadline - Date.now()));
+          };
+          // Hosts started before the replay marker forward commands only after
+          // flushing their backlog. A read-only round trip fences that stream.
+          const legacyFence = () => {
+            void sendCommand({ type: 'get_state' }).then(armTimeout, armTimeout);
+          };
+          resident!.once('replayed', armTimeout);
+          resident!.once('legacyAttach', legacyFence);
           request.cancelRestoredAck = () => {
+            resident!.off('replayed', armTimeout);
+            resident!.off('legacyAttach', legacyFence);
             clearTimeout(timer);
             pendingCommands.delete(commandId);
             request.cancelRestoredAck = undefined;
