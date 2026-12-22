@@ -282,6 +282,8 @@ it.each(['timeout', 'disconnect'] as const)(
     f.decision('first');
     f.emit({ type: 'agent_settled', runId: 'run-one' });
     if (failure === 'disconnect') mocks.spawn.mock.results.at(-1)!.value.emit('close', 9);
+    // Keep polling for unintended retries without running 12,000 idle SQLite polls.
+    if (failure === 'timeout') config.pollInterval = 1000;
     await vi.advanceTimersByTimeAsync(failure === 'timeout' ? 120000 : 0);
     expect(f.rows()[1]).toEqual({ content: 'sent', status: 'failed' });
     expect(f.commands.filter((c) => c.type === 'prompt')).toHaveLength(1);
