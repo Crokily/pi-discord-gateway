@@ -134,9 +134,10 @@ export function runPiHost(launch: PiHostLaunch): void {
           const after = typeof control.after === 'number' ? control.after : 0;
           dropThrough(after);
           socket.write(
-            `0 ${JSON.stringify({ host: 'attached', hostPid: process.pid, piPid: pi.pid ?? null })}\n`,
+            `0 ${JSON.stringify({ host: 'attached', replayMarker: true, hostPid: process.pid, piPid: pi.pid ?? null })}\n`,
           );
           for (const entry of buffered) socket.write(`${entry.seq} ${entry.line}\n`);
+          socket.write('0 {"host":"replayed"}\n');
           if (exited) finishWithClient(socket);
           continue;
         }

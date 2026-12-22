@@ -282,6 +282,8 @@ it.each(['timeout', 'disconnect'] as const)(
     f.decision('first');
     f.emit({ type: 'agent_settled', runId: 'run-one' });
     if (failure === 'disconnect') mocks.spawn.mock.results.at(-1)!.value.emit('close', 9);
+    // Keep polling for unintended retries without running 12,000 idle SQLite polls.
+    if (failure === 'timeout') config.pollInterval = 1000;
     await vi.advanceTimersByTimeAsync(failure === 'timeout' ? 120000 : 0);
     expect(f.rows()[1]).toEqual({ content: 'sent', status: 'failed' });
     expect(f.commands.filter((c) => c.type === 'prompt')).toHaveLength(1);
@@ -315,3 +317,82 @@ it('keeps ACK-first accepted input processing until its actual user-message cons
   expect(mocks.send.mock.calls.map((call) => call[1])).toEqual(['first', 'second']);
   expect(f.commands.filter((c) => c.type === 'steer')).toHaveLength(1);
 });
+
+async function resumeAfterPark() {
+  const f = fixture();
+  f.enqueue('launch');
+  startProcessingLoop();
+  await vi.advanceTimersByTimeAsync(0);
+  f.start(f.commands.find((c) => c.type === 'prompt')!.message!, 'parent');
+  f.emit({
+    type: 'tool_execution_end',
+    toolName: 'subagent',
+    isError: false,
+    result: { content: [], terminate: true, park: true },
+  });
+  f.emit({ type: 'agent_settled', runId: 'parent' });
+  await vi.advanceTimersByTimeAsync(10);
+  expect(f.rows()).toEqual([{ content: 'launch', status: 'done' }]);
+  f.emit({ type: 'agent_start', runId: 'native' });
+  return f;
+}
+
+it('steers consecutive Discord inputs FIFO into the native resume without another prompt', async () => {
+  const f = await resumeAfterPark();
+  config.steerBatchMaxMessages = 1;
+  f.enqueue('first');
+  f.enqueue('second');
+  await vi.advanceTimersByTimeAsync(30);
+  const steers = () => f.commands.filter((c) => c.type === 'steer');
+  expect(steers()).toHaveLength(1);
+  expect(steers()[0]).toMatchObject({
+    expectedRunId: 'native',
+    message: expect.stringContaining('first'),
+  });
+  f.ack(steers()[0], { accepted: true });
+  await vi.advanceTimersByTimeAsync(10);
+  expect(steers()[1]).toMatchObject({
+    expectedRunId: 'native',
+    message: expect.stringContaining('second'),
+  });
+  for (const c of steers()) f.emit({ type: 'steering_consumed', message: c.message });
+  f.decision('complete');
+  f.emit({ type: 'agent_settled', runId: 'native' });
+  f.ack(steers()[1], { accepted: true });
+  await vi.advanceTimersByTimeAsync(30);
+  expect(f.rows().slice(1)).toEqual([
+    { content: 'first', status: 'done' },
+    { content: 'second', status: 'done' },
+  ]);
+  expect(steers()).toHaveLength(2);
+  expect(f.commands.filter((c) => c.type === 'prompt')).toHaveLength(1);
+});
+
+it.each(['declined', 'uncertain', 'unconsumed'])(
+  'serializes native settlement with a late %s ACK',
+  async (outcome) => {
+    const f = await resumeAfterPark();
+    f.enqueue('earlier');
+    await vi.advanceTimersByTimeAsync(10);
+    const steer = f.commands.find((c) => c.type === 'steer')!;
+    f.enqueue('later');
+    f.decision('complete');
+    f.emit({ type: 'agent_settled', runId: 'native' });
+    await vi.advanceTimersByTimeAsync(30);
+    const prompts = () => f.commands.filter((c) => c.type === 'prompt');
+    expect(prompts()).toHaveLength(1);
+    f.ack(
+      steer,
+      outcome === 'declined'
+        ? { accepted: false, reason: 'run_not_accepting' }
+        : outcome === 'uncertain'
+          ? {}
+          : { accepted: true },
+    );
+    await vi.advanceTimersByTimeAsync(30);
+    expect(prompts()).toHaveLength(2);
+    expect(prompts()[1].message).toContain(outcome === 'declined' ? 'earlier' : 'later');
+    expect(f.rows()[1]).toMatchObject({ status: outcome === 'declined' ? 'processing' : 'failed' });
+    expect(f.commands.filter((c) => c.type === 'steer')).toHaveLength(1);
+  },
+);

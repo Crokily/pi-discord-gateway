@@ -24,6 +24,7 @@ import { tmpdir } from 'node:os';
 import { dirname, join } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { config } from '../config.js';
+import type { AgentResult } from '../types.js';
 import { logger } from '../logger.js';
 import { resolveChannelSessionDir } from '../session/path.js';
 import type { PiHostLaunch } from './pi-host.js';
@@ -45,12 +46,20 @@ export interface ResidentPiRecord {
   snapshot?: ResidentSnapshot;
 }
 
+/** Written before stdin; an absent ACK is uncertain, never permission to resend. */
+export interface NativeSteer {
+  commandId: string;
+  runId: string;
+  deadline: number;
+  accepted?: boolean;
+}
+
 export interface ResidentSnapshot {
   lastSeq: number;
   connection: Record<string, unknown>;
   /** Present while a Gateway request (queue row) is in flight on this Pi. */
-  request?: { queue: unknown };
-  steering: Array<{ message: string; rowids: number[] }>;
+  request?: { queue: unknown; settledResult?: AgentResult };
+  steering: Array<{ message: string; rowids: number[]; native?: NativeSteer }>;
 }
 
 export function residentRecordPath(channelFolder: string): string {
@@ -272,11 +281,16 @@ export class ResidentPiProcess extends EventEmitter {
     if (seq === 0) {
       const message = JSON.parse(payload) as {
         host: string;
+        replayMarker?: boolean;
         piPid?: number;
         code?: number | null;
         stderr?: string;
       };
-      if (message.host === 'attached') this.piPid = message.piPid ?? undefined;
+      if (message.host === 'attached') {
+        this.piPid = message.piPid ?? undefined;
+        if (!message.replayMarker) this.emit('legacyAttach');
+      }
+      if (message.host === 'replayed') this.emit('replayed');
       if (message.host === 'exit') {
         this.piExited = true;
         if (message.stderr) this.stderr.emit('data', Buffer.from(message.stderr));
