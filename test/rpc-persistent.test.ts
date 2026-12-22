@@ -46,14 +46,16 @@ const answer = command => {
   send({type:'message_end',message:{role:'assistant',content:[{type:'toolCall',name:'wait_for_user',arguments:{question:'Which account?'}}],stopReason:'toolUse'}});
   send({type:'work_contract',record:{status:'awaiting_input',question:'Which account?'}});
  } else if(command.message === 'repeated-intermediate') {
-  text('progress once');
-  text('progress once');
+  text('progress');
+  text('progress');
+  send({type:'message_end',message:{role:'assistant',content:[{type:'text',text:'checking'},{type:'toolCall',name:'read',arguments:{path:'tool input'}}],stopReason:'toolUse'}});
+  send({type:'message_end',message:{role:'toolResult',content:[{type:'text',text:'tool output'}]}});
   text('progress restated');
   send({type:'work_contract',record:{status:'resolved',decision:{outcome:'completed',summary:'final once'}}});
  } else if(command.message === 'repeated-without-decision') {
-  text('visible once');
-  text('hidden repeat');
-  text('hidden restatement');
+  text('first');
+  text('second');
+  text('final reply');
  } else if(command.message === 'park') {
   send({type:'message_start',message:{role:'assistant',content:[]}});
   send({type:'message_end',message:{role:'assistant',content:[{type:'toolCall',name:'subagent',arguments:{}}],stopReason:'toolUse'}});
@@ -337,7 +339,7 @@ describe('persistent RPC connection', () => {
     expect(crashed.error).toContain('unexpectedly');
   });
 
-  it('publishes only the first intermediate text for one input, then the explicit final summary', async () => {
+  it('delivers distinct equal events and mixed assistant text in order without tool payloads', async () => {
     const root = fixture();
     const onAssistantMessage = vi.fn();
     const result = await invokeAgent('channel', 'repeated-intermediate', {
@@ -347,12 +349,15 @@ describe('persistent RPC connection', () => {
     });
     expect(result).toEqual({ ok: true, text: 'final once', workOutcome: 'completed' });
     expect(onAssistantMessage.mock.calls.map(([text]) => text)).toEqual([
-      'progress once',
+      'progress',
+      'progress',
+      'checking',
+      'progress restated',
       'final once',
     ]);
   });
 
-  it('does not expose or return later text-only continuations when work settles without a decision', async () => {
+  it('delivers every continuation and returns the latest text without a work decision', async () => {
     const root = fixture();
     const onAssistantMessage = vi.fn();
     const result = await invokeAgent('channel', 'repeated-without-decision', {
@@ -360,8 +365,12 @@ describe('persistent RPC connection', () => {
       onAssistantMessage,
       connectionDelivery: sinks(),
     });
-    expect(result).toEqual({ ok: true, text: 'visible once' });
-    expect(onAssistantMessage).toHaveBeenCalledExactlyOnceWith('visible once');
+    expect(result).toEqual({ ok: true, text: 'final reply' });
+    expect(onAssistantMessage.mock.calls.map(([text]) => text)).toEqual([
+      'first',
+      'second',
+      'final reply',
+    ]);
   });
 
   it('reports a parent parked after an async launch as waiting, not a missing reply', async () => {

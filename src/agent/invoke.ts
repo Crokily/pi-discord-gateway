@@ -481,11 +481,6 @@ function runRpcConnection(setup: RpcConnectionSetup): void {
     let commandSequence = 0;
     let lastAssistantText = '';
     let lastDeliveredText = '';
-    // Pi may make several text-only continuation turns while one work checkpoint stays active.
-    // Preserve every turn in Pi's transcript/context, but expose at most one intermediate
-    // assistant message per user/native-input boundary. Explicit work-control output remains
-    // separately deliverable through the work_contract event.
-    let intermediateTextDelivered = false;
     // Latest agy progress text posted to the channel. The agy provider repeats it as the
     // finish_work summary when nothing new remains, and that summary is not posted again.
     let lastAgyProgressText = '';
@@ -692,7 +687,6 @@ function runRpcConnection(setup: RpcConnectionSetup): void {
     const resetOutput = () => {
       lastAssistantText = '';
       lastDeliveredText = '';
-      intermediateTextDelivered = false;
       lastAgyProgressText = '';
       workOutcome = undefined;
       lastAssistantError = '';
@@ -892,7 +886,6 @@ function runRpcConnection(setup: RpcConnectionSetup): void {
           compacting,
           lastAssistantText,
           lastDeliveredText,
-          intermediateTextDelivered,
           lastAgyProgressText,
           workOutcome,
           lastAssistantError,
@@ -951,7 +944,6 @@ function runRpcConnection(setup: RpcConnectionSetup): void {
       compacting = state.compacting ?? false;
       lastAssistantText = state.lastAssistantText ?? '';
       lastDeliveredText = state.lastDeliveredText ?? '';
-      intermediateTextDelivered = state.intermediateTextDelivered ?? false;
       lastAgyProgressText = state.lastAgyProgressText ?? '';
       workOutcome = state.workOutcome;
       lastAssistantError = state.lastAssistantError ?? '';
@@ -1207,9 +1199,6 @@ function runRpcConnection(setup: RpcConnectionSetup): void {
           return;
         }
 
-        // A queued user message is a new public-response boundary even when Pi consumes
-        // it inside the same physical agent run.
-        intermediateTextDelivered = false;
         markSteeringConsumed(userText);
         return;
       }
@@ -1244,9 +1233,8 @@ function runRpcConnection(setup: RpcConnectionSetup): void {
           ? message.message.errorMessage || 'Pi assistant message ended with an error'
           : '';
         lastProviderError = lastAssistantError;
-        if (text && (!persistent || !intermediateTextDelivered)) {
+        if (text) {
           lastAssistantText = text;
-          intermediateTextDelivered = true;
           const deliver = assistantDelivery();
           if (deliver) enqueueRpcDelivery(text, deliver);
         }
@@ -1323,9 +1311,6 @@ function runRpcConnection(setup: RpcConnectionSetup): void {
           runActive = true;
           currentRunId = typeof message.runId === 'string' ? message.runId : undefined;
           legacyAgentEndPending = false;
-          // Native completion and a fresh prompt start a new physical run. Automatic
-          // text-only continuation turns do not emit agent_start and stay suppressed.
-          intermediateTextDelivered = false;
           if (persistent && !requestResolve) resetOutput();
         }
         cancelLegacySettlement();
