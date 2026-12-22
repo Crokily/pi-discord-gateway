@@ -33,6 +33,7 @@ import {
   type InvokeOptions,
   hasReloadingResidents,
   hasResidentAgent,
+  nativeSteeringRunId,
   isResidentReloading,
   refreshResidentSettings,
   invokeAgent,
@@ -155,17 +156,18 @@ function findResumableResidents(): ResumableResident[] {
 function resumeResident(resident: ResumableResident): void {
   const { jid, record, request } = resident;
   const steeringRows = (record.snapshot?.steering ?? []).flatMap((steer) => steer.rowids);
-  if (steeringRows.length > 0) acceptedSteeringRows.set(jid, new Set(steeringRows));
   const row = request ? getQueuedMessage(request.rowid) : undefined;
   if (!request || !row) {
     void resumeResidentAgent(resident.folder, record, {
       resolveSettings: channelSettingsResolver(jid),
       connectionDelivery: connectionDeliveryFor(jid),
       steeringConsumed: (rowids) => markSteeringRowsConsumed(jid, rowids),
+      steeringUnconsumed: failNativeSteeringRows,
     });
     logger.info({ jid, hostPid: record.hostPid }, 'Resident Pi reattached (idle)');
     return;
   }
+  if (steeringRows.length > 0) acceptedSteeringRows.set(jid, new Set(steeringRows));
   logger.info(
     { jid, rowid: row.rowid, hostPid: record.hostPid },
     'Resident Pi reattached with request in progress',
@@ -230,6 +232,15 @@ function dispatch(): void {
       dispatchSteeringMessage(jid);
       continue;
     }
+    // Hold the channel through attachment preparation, the guarded ACK and
+    // the row commit even if Pi goes idle between polls.
+    if (steeringTasksByChannel.has(jid)) continue;
+    const folder = config.piRpcPersistent && getChannel(jid)?.folder;
+    const nativeRunId = folder && nativeSteeringRunId(folder);
+    if (nativeRunId) {
+      dispatchSteeringMessage(jid, nativeRunId);
+      continue;
+    }
     if (activeTaskPromises.size >= config.maxConcurrency) continue;
     if (hasReloadingResidents()) {
       const folder = getChannel(jid)?.folder;
@@ -282,10 +293,14 @@ function startChannelTask(jid: string, msg: QueuedMessage, resume?: ResumeReques
   }
 }
 
-function dispatchSteeringMessage(jid: string): void {
+function dispatchSteeringMessage(jid: string, nativeRunId?: string): void {
   if (steeringTasksByChannel.has(jid)) return;
 
   const channel = getChannel(jid);
+  if (nativeRunId && channel) {
+    activeChannelGenerations.set(jid, Symbol(jid));
+    activeChannelControllers.set(jid, new AbortController());
+  }
   const generation = activeChannelGenerations.get(jid);
   const parentController = activeChannelControllers.get(jid);
   if (!channel || !generation || !parentController) return;
@@ -302,6 +317,7 @@ function dispatchSteeringMessage(jid: string): void {
     generation,
     parentController.signal,
     controller.signal,
+    nativeRunId,
   )
     .catch((err: any) => {
       logger.error({ jid, err: err.message }, 'Steering batch task failed');
@@ -310,6 +326,10 @@ function dispatchSteeringMessage(jid: string): void {
       parentController.signal.removeEventListener('abort', abortFromParent);
       if (steeringTasksByChannel.get(jid) === steeringTask) {
         steeringTasksByChannel.delete(jid);
+        if (nativeRunId) {
+          activeChannelGenerations.delete(jid);
+          activeChannelControllers.delete(jid);
+        }
       }
       steeringTaskControllers.delete(controller);
       steeringTaskPromises.delete(taskPromise);
@@ -332,6 +352,7 @@ async function processSteeringMessages(
   generation: symbol,
   parentSignal: AbortSignal,
   signal: AbortSignal,
+  nativeRunId?: string,
 ): Promise<void> {
   if (signal.aborted || !isCurrentGeneration(jid, generation)) return;
 
@@ -362,6 +383,8 @@ async function processSteeringMessages(
       signal,
       processingComplete,
       rowids,
+      nativeRunId,
+      onUnconsumed: nativeRunId ? () => failNativeSteeringRows(rowids) : undefined,
       onConsumed: () => {
         if (!taskResourcesAvailable || signal.aborted) return;
         markSteeringRowsConsumed(jid, rowids);
@@ -379,7 +402,7 @@ async function processSteeringMessages(
     }
 
     for (const message of prepared.messages) logMessage(jid, 'user', message.content);
-    if (!consumed) {
+    if (!consumed && !nativeRunId) {
       const rows = acceptedSteeringRows.get(jid) || new Set<number>();
       for (const rowid of rowids) rows.add(rowid);
       acceptedSteeringRows.set(jid, rows);
@@ -399,6 +422,10 @@ async function processSteeringMessages(
   } finally {
     finishProcessing();
   }
+}
+
+function failNativeSteeringRows(rowids: number[]): void {
+  if (taskResourcesAvailable) markMessagesFailed(rowids);
 }
 
 function markSteeringRowsConsumed(jid: string, rowids: number[]): void {

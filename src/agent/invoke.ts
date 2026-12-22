@@ -64,6 +64,7 @@ interface RpcResponse {
 interface PendingSteeringMessage {
   message: string;
   consumed: boolean;
+  onUnconsumed?: () => void;
   onConsumed?: () => void | Promise<void>;
   /** Queue rows carried by this steer; persisted so a later Gateway can complete them. */
   rowids?: number[];
@@ -107,13 +108,10 @@ interface ActiveRpcInvocation {
   request?: (prompt: string, opts?: InvokeOptions) => Promise<AgentResult>;
   stop?: () => Promise<void>;
   closing?: boolean;
+  nativeRunId?: () => string | undefined;
   trackSteering?: (processing: Promise<void>) => void;
   sendCommand: (command: Record<string, unknown>) => Promise<RpcResponse>;
-  sendSteer: (
-    message: string,
-    onConsumed?: () => void | Promise<void>,
-    rowids?: number[],
-  ) => Promise<boolean>;
+  sendSteer: (message: string, opts?: SteeringOptions) => Promise<boolean>;
   /** Resident Pi only: hand the Pi to the next Gateway process. */
   detach?: (timeoutMs: number) => Promise<void>;
   reload?: () => void;
@@ -233,6 +231,7 @@ export function resumeResidentAgent(
   opts: InvokeOptions & {
     connectionDelivery: ConnectionDelivery;
     steeringConsumed: (rowids: number[]) => void;
+    steeringUnconsumed?: (rowids: number[]) => void;
   },
 ): Promise<AgentResult> {
   return new Promise<AgentResult>((resolve) => {
@@ -249,7 +248,11 @@ export function resumeResidentAgent(
       resolve,
       connectionDelivery: opts.connectionDelivery,
       resolveSettings: opts.resolveSettings,
-      restore: { snapshot: record.snapshot, steeringConsumed: opts.steeringConsumed },
+      restore: {
+        snapshot: record.snapshot,
+        steeringConsumed: opts.steeringConsumed,
+        steeringUnconsumed: opts.steeringUnconsumed,
+      },
     });
   });
 }
@@ -271,17 +274,25 @@ export function stripInlineRpcPayloads(rawLine: string): string {
 const MAX_STDERR_BYTES = 64 * 1024;
 const MAX_PENDING_DELIVERY_BYTES = 4 * 1024 * 1024;
 
+interface SteeringOptions {
+  attachments?: string | null;
+  signal?: AbortSignal;
+  onConsumed?: () => void | Promise<void>;
+  processingComplete?: Promise<void>;
+  nativeRunId?: string;
+  onUnconsumed?: () => void;
+  rowids?: number[];
+}
+
+export function nativeSteeringRunId(channelFolder: string): string | undefined {
+  return activeRpcInvocations.get(channelFolder)?.nativeRunId?.();
+}
+
 /** Queue a Discord message into an active Pi run using Pi's native steering queue. */
 export async function steerActiveAgent(
   channelFolder: string,
   userText: string,
-  opts?: {
-    attachments?: string | null;
-    signal?: AbortSignal;
-    onConsumed?: () => void | Promise<void>;
-    processingComplete?: Promise<void>;
-    rowids?: number[];
-  },
+  opts?: SteeringOptions,
 ): Promise<boolean> {
   const invocation = activeRpcInvocations.get(channelFolder);
   if (!invocation) return false;
@@ -289,7 +300,7 @@ export async function steerActiveAgent(
   const steering = (async () => {
     const prompt = await buildPromptWithAttachments(channelFolder, userText, opts);
     if (activeRpcInvocations.get(channelFolder) !== invocation) return false;
-    return invocation.sendSteer(prompt, opts?.onConsumed, opts?.rowids);
+    return invocation.sendSteer(prompt, opts);
   })();
   // Include attachment preparation and the caller's row-state commit, not just
   // the transport ACK. The queue resolves processingComplete in its finally.
@@ -430,7 +441,11 @@ interface RpcConnectionSetup {
   connectionDelivery?: ConnectionDelivery;
   resolveSettings?: () => DesiredAgentSettings;
   /** Reattach to a resident Pi left by a previous Gateway process. */
-  restore?: { snapshot?: ResidentSnapshot; steeringConsumed: (rowids: number[]) => void };
+  restore?: {
+    snapshot?: ResidentSnapshot;
+    steeringConsumed: (rowids: number[]) => void;
+    steeringUnconsumed?: (rowids: number[]) => void;
+  };
 }
 
 function runRpcConnection(setup: RpcConnectionSetup): void {
@@ -498,6 +513,7 @@ function runRpcConnection(setup: RpcConnectionSetup): void {
     let currentRunId: string | undefined;
     let requestRunId: string | undefined;
     let steeringClosed = false;
+    let guardedSteer = false;
     const steeringProcessing = new Set<Promise<void>>();
     let finished = false;
     let initialPromptObserved = false;
@@ -569,8 +585,7 @@ function runRpcConnection(setup: RpcConnectionSetup): void {
 
     const sendSteer = async (
       message: string,
-      onConsumed?: () => void | Promise<void>,
-      rowids?: number[],
+      { onConsumed, rowids, nativeRunId, onUnconsumed }: SteeringOptions = {},
     ): Promise<boolean> => {
       // Steering has priority over follow-ups in Pi. Do not let it become
       // the user event that identifies a still-unconsumed initial prompt.
@@ -580,17 +595,25 @@ function runRpcConnection(setup: RpcConnectionSetup): void {
         // `/pi reload`: later messages wait for the next Pi instead of joining this one.
         reloadRequested ||
         (persistent &&
-          (!requestResolve || !initialPromptObserved || steeringClosed || !requestRunId))
+          (nativeRunId
+            ? nativeRunId !== activeInvocation.nativeRunId?.()
+            : !requestResolve || !initialPromptObserved || steeringClosed || !requestRunId))
       )
         return false;
-      const request: PendingSteeringMessage = { message, consumed: false, onConsumed, rowids };
+      const request: PendingSteeringMessage = {
+        message,
+        consumed: false,
+        onConsumed,
+        rowids,
+        onUnconsumed,
+      };
       pendingSteeringMessages.push(request);
 
       try {
         const response = await sendCommand({
           type: 'steer',
           message,
-          ...(persistent ? { expectedRunId: requestRunId } : {}),
+          ...(persistent ? { expectedRunId: nativeRunId ?? requestRunId } : {}),
         });
         if (!response.success) {
           removePendingSteering(request);
@@ -620,6 +643,7 @@ function runRpcConnection(setup: RpcConnectionSetup): void {
         return true;
       } catch (error) {
         removePendingSteering(request);
+        if (persistent && request.consumed) return true;
         // In persistent mode false means definitely unsent. A lost response
         // after writing is uncertain even if the connection has since closed.
         if (!persistent && activeRpcInvocations.get(channelFolder) !== activeInvocation)
@@ -732,7 +756,8 @@ function runRpcConnection(setup: RpcConnectionSetup): void {
           throw new Error('Pi did not return pendingMessageCount for request admission');
         }
         if (activeInvocation.closing || detaching) return undefined;
-        if (data.capabilities?.guardedSteer !== 1 || data.pendingMessageCount !== 0) {
+        guardedSteer = data.capabilities?.guardedSteer === 1;
+        if (!guardedSteer || data.pendingMessageCount !== 0) {
           const done = requestResolve;
           requestResolve = undefined;
           opts = undefined;
@@ -807,8 +832,17 @@ function runRpcConnection(setup: RpcConnectionSetup): void {
     };
 
     if (persistent) {
+      activeInvocation.nativeRunId = () =>
+        guardedSteer &&
+        runActive &&
+        !requestResolve &&
+        !detaching &&
+        !reloadRequested &&
+        !activeInvocation.closing
+          ? currentRunId
+          : undefined;
       activeInvocation.trackSteering = (processing) => {
-        if (!requestResolve || steeringClosed) return;
+        if ((!requestResolve || steeringClosed) && !activeInvocation.nativeRunId?.()) return;
         steeringProcessing.add(processing);
         void processing.finally(() => steeringProcessing.delete(processing)).catch(() => {});
       };
@@ -897,6 +931,7 @@ function runRpcConnection(setup: RpcConnectionSetup): void {
           currentRunId,
           requestRunId,
           steeringClosed,
+          guardedSteer,
           initialPromptObserved,
           promptSubmitted,
           promptGuarded,
@@ -955,6 +990,7 @@ function runRpcConnection(setup: RpcConnectionSetup): void {
       currentRunId = state.currentRunId;
       requestRunId = state.requestRunId;
       steeringClosed = state.steeringClosed ?? false;
+      guardedSteer = state.guardedSteer ?? false;
       initialPromptObserved = state.initialPromptObserved ?? false;
       promptSubmitted = state.promptSubmitted ?? false;
       promptGuarded = state.promptGuarded ?? false;
@@ -972,6 +1008,9 @@ function runRpcConnection(setup: RpcConnectionSetup): void {
           consumed: false,
           rowids: steer.rowids,
           onConsumed: () => restore.steeringConsumed(steer.rowids),
+          onUnconsumed: !requestResolve
+            ? () => restore.steeringUnconsumed?.(steer.rowids)
+            : undefined,
         });
       }
       logger.info(
@@ -1035,7 +1074,22 @@ function runRpcConnection(setup: RpcConnectionSetup): void {
       done?.({ ok: false, text: '', detached: true });
     }
 
+    // Native runs have no request finalizer. Let late ACKs/declines commit before
+    // failing accepted rows for which Pi never reported consumption.
+    const finalizeNativeSteering = () => {
+      const pending = pendingSteeringMessages.filter((request) => request.onUnconsumed);
+      if (!pending.length) return;
+      void Promise.allSettled([...steeringProcessing]).then(() => {
+        for (const request of pending) {
+          if (!pendingSteeringMessages.includes(request)) continue;
+          removePendingSteering(request);
+          request.onUnconsumed!();
+        }
+      });
+    };
+
     const unregister = () => {
+      if (!detaching) finalizeNativeSteering();
       if (activeRpcInvocations.get(channelFolder) === activeInvocation) {
         activeRpcInvocations.delete(channelFolder);
       }
@@ -1367,6 +1421,8 @@ function runRpcConnection(setup: RpcConnectionSetup): void {
         if (activeInvocation.closing || (requestResolve && initialPromptObserved && settled))
           return;
         cancelLegacySettlement();
+        runActive = false;
+        if (!requestResolve) finalizeNativeSteering();
         const result = currentResult();
         const requestConsumed = Boolean(requestResolve && initialPromptObserved);
         if (result.ok && lastAssistantText !== lastDeliveredText) {

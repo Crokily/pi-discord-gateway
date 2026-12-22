@@ -16,6 +16,7 @@ vi.mock('../src/agent/invoke.js', () => ({
   hasReloadingResidents: () => false,
   invokeAgent: mocks.invoke,
   steerActiveAgent: vi.fn(),
+  nativeSteeringRunId: () => undefined,
   hasResidentAgent: () => true,
   refreshResidentSettings: vi.fn(),
   stopResidentAgent: mocks.stop,
