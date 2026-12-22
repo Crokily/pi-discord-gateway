@@ -1,3 +1,5 @@
+import { spawn } from 'node:child_process';
+import { once } from 'node:events';
 import { chmodSync, existsSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
@@ -218,6 +220,24 @@ const channel = {
   thinkingOverride: '' as const,
   cwdOverride: '',
 };
+
+// The fixture removes the trigger before writing stdout. Observe the response
+// at the host without acknowledging it, so the next attach really replays it.
+async function bufferSteerAck(root: string) {
+  const { ResidentPiProcess, readResidentRecord } = await import('../src/agent/resident-pi.js');
+  const record = readResidentRecord(channel.folder)!;
+  const observer = new ResidentPiProcess(channel.folder, record, record.snapshot!.lastSeq);
+  let buffered = false;
+  observer.stdout.on('data', (line: Buffer) => {
+    if (JSON.parse(line.toString()).command === 'steer') buffered = true;
+  });
+  try {
+    writeFileSync(join(root, 'ack-steer'), '1');
+    await vi.waitFor(() => expect(buffered).toBe(true), { timeout: 5000 });
+  } finally {
+    observer.detach();
+  }
+}
 
 it('Gateway restart mid-turn: Pi keeps running and the reply is delivered once after reattach', async () => {
   const root = newRoot();
@@ -501,6 +521,164 @@ it('retains ordinary steering and delivered progress across a crash before ACK',
   }
 }, 30000);
 
+it.each(['buffered', 'after settlement'])(
+  'requeues an ordinary decline ahead of later rows across restart (%s)',
+  async (timing) => {
+    const root = newRoot();
+    setupEnv(root, writeFixturePi(root, 'pi-fixture'));
+    let gateway = await bootGateway();
+    const { readResidentRecord } = await import('../src/agent/resident-pi.js');
+    const snapshot = () => readResidentRecord(channel.folder)?.snapshot;
+    const enqueue = (content: string) =>
+      gateway.db.enqueueMessage({
+        channelJid: channel.jid,
+        sender: 'user',
+        senderName: 'User',
+        content,
+        timestamp: new Date().toISOString(),
+      });
+    const commands = () =>
+      readLines(join(root, 'commands'))
+        .map((line) => JSON.parse(line))
+        .filter((c) => c.type === 'prompt' || c.type === 'steer');
+    gateway.db.registerChannel(channel);
+    gateway.queue.startProcessingLoop();
+    try {
+      enqueue('slow');
+      await vi.waitFor(() => expect(snapshot()?.connection.initialPromptObserved).toBe(true), {
+        timeout: 10000,
+      });
+      trackHost(channel.folder, join(root, 'sessions'));
+      enqueue('decline');
+      await vi.waitFor(() => expect(commands()).toHaveLength(2));
+      expect(snapshot()?.steering).toMatchObject([
+        { rowids: [2], native: { commandId: commands()[1].id, runId: 'run-1' } },
+      ]);
+      enqueue('later');
+      await gateway.queue.stopProcessingLoop({ timeoutMs: 0 });
+      gateway.db.closeDb();
+      if (timing === 'buffered') {
+        await bufferSteerAck(root);
+      }
+      gateway = await bootGateway();
+      gateway.queue.startProcessingLoop();
+      if (timing === 'buffered') {
+        await vi.waitFor(() => expect(gateway.db.getQueuedMessage(2)?.status).toBe('pending'));
+      } else {
+        writeFileSync(join(root, 'release'), '1');
+        await vi.waitFor(() => expect(mocks.send).toHaveBeenCalledTimes(1));
+        // The replayed request cannot finalize the steer or admit the next row yet.
+        await new Promise((resolve) => setTimeout(resolve, 300));
+        expect(gateway.db.getQueuedMessage(1)?.status).toBe('processing');
+        expect(gateway.db.getQueuedMessage(2)?.status).toBe('processing');
+        expect(snapshot()?.request).toBeDefined();
+      }
+      expect(gateway.db.getQueuedMessage(3)?.status).toBe('pending');
+      expect(commands()).toHaveLength(2);
+      writeFileSync(join(root, timing === 'buffered' ? 'release' : 'ack-steer'), '1');
+      await vi.waitFor(
+        () =>
+          expect([1, 2, 3].map((id) => gateway.db.getQueuedMessage(id)?.status)).toEqual([
+            'done',
+            'done',
+            'done',
+          ]),
+        { timeout: 5000 },
+      );
+      expect(commands().map((c) => [c.type, c.message.split('\n').at(-1)])).toEqual([
+        ['prompt', 'slow'],
+        ['steer', 'decline'],
+        ['prompt', 'decline'],
+        ['prompt', 'later'],
+      ]);
+    } finally {
+      gateway.queue.abortChannelTask(channel.jid);
+      await gateway.invoke.shutdownResidentAgents();
+      await gateway.queue.stopProcessingLoop({ timeoutMs: 1000 });
+      gateway.db.closeDb();
+    }
+  },
+  30000,
+);
+
+it('does not redeliver a native reply after SIGKILL with a durable outstanding ACK', async () => {
+  const root = newRoot();
+  setupEnv(root, writeFixturePi(root, 'pi-fixture'));
+  const gateway = await bootGateway();
+  const { readResidentRecord } = await import('../src/agent/resident-pi.js');
+  gateway.db.registerChannel(channel);
+  gateway.db.enqueueMessage({
+    channelJid: channel.jid,
+    sender: 'user',
+    senderName: 'User',
+    content: 'held',
+    timestamp: new Date().toISOString(),
+  });
+  expect(gateway.db.claimMessages([1])).toBe(true);
+  // Kill the actual connection owner, without any pause, detach, or final checkpoint.
+  const owner = spawn(
+    process.execPath,
+    [
+      '--import',
+      'tsx',
+      '--input-type=module',
+      '-e',
+      `
+    import { appendFileSync, writeFileSync } from 'node:fs';
+    import { join } from 'node:path';
+    import { setTimeout } from 'node:timers/promises';
+    import { invokeAgent, nativeSteeringRunId, steerActiveAgent } from './src/agent/invoke.ts';
+    const root = process.env.PI_CWD;
+    await invokeAgent('resident','park',{connectionDelivery:{
+      onAssistantMessage: text => appendFileSync(join(root,'deliveries'), text),
+      onError: error => { throw new Error(error); },
+    }});
+    writeFileSync(join(root,'continue'),'1');
+    while (!nativeSteeringRunId('resident')) await setTimeout(10);
+    await steerActiveAgent('resident','held',{nativeRunId:'run-2',rowids:[1],onUnconsumed:()=>{}});
+  `,
+    ],
+    { stdio: ['ignore', 'ignore', 'inherit'] },
+  );
+  try {
+    await vi.waitFor(
+      () =>
+        expect(
+          readLines(join(root, 'commands')).some((line) => JSON.parse(line).type === 'steer'),
+        ).toBe(true),
+      { timeout: 10000 },
+    );
+    trackHost(channel.folder, join(root, 'sessions'));
+    writeFileSync(join(root, 'release'), '1');
+    await vi.waitFor(() =>
+      expect(readLines(join(root, 'deliveries'))).toEqual(['continued from pi-fixture']),
+    );
+    await vi.waitFor(() =>
+      expect(readResidentRecord(channel.folder)?.snapshot).toMatchObject({
+        connection: { runActive: false, lastDeliveredText: 'continued from pi-fixture' },
+        steering: [{ rowids: [1], native: { commandId: expect.any(String) } }],
+      }),
+    );
+    const exited = once(owner, 'exit');
+    owner.kill('SIGKILL');
+    await exited;
+    gateway.queue.startProcessingLoop();
+    writeFileSync(join(root, 'ack-steer'), '1');
+    await vi.waitFor(() => expect(gateway.db.getQueuedMessage(1)?.status).toBe('failed'), {
+      timeout: 5000,
+    });
+    expect(mocks.send).not.toHaveBeenCalled();
+    expect(
+      readLines(join(root, 'commands')).filter((line) => JSON.parse(line).type === 'steer'),
+    ).toHaveLength(1);
+  } finally {
+    if (!owner.killed) owner.kill('SIGKILL');
+    await gateway.invoke.shutdownResidentAgents();
+    await gateway.queue.stopProcessingLoop({ timeoutMs: 1000 });
+    gateway.db.closeDb();
+  }
+}, 30000);
+
 it.each(['consume', 'decline', 'accepted', 'timeout', 'expired consume', 'expired decline'])(
   'recovers a native steer across restart before ACK (%s)',
   async (outcome) => {
@@ -550,9 +728,10 @@ it.each(['consume', 'decline', 'accepted', 'timeout', 'expired consume', 'expire
       if (!outcome.includes('consume')) {
         writeFileSync(join(root, 'release'), '1');
         await vi.waitFor(() => expect(mocks.send).toHaveBeenCalledTimes(1));
-        // Cross the normal checkpoint interval while the late ACK is held.
-        await new Promise((resolve) => setTimeout(resolve, 350));
-        expect(snapshot()?.lastSeq).toBe(atWrite?.lastSeq);
+        // The delivery is durable even though the ACK is still held.
+        await vi.waitFor(() => expect(snapshot()?.connection.runActive).toBe(false));
+        expect(snapshot()?.lastSeq).toBeGreaterThan(atWrite!.lastSeq);
+        expect(snapshot()?.steering).toEqual(atWrite?.steering);
       }
       await gateway.queue.stopProcessingLoop({ timeoutMs: 0 });
       expect(snapshot()?.steering).toEqual(atWrite?.steering);
@@ -566,8 +745,7 @@ it.each(['consume', 'decline', 'accepted', 'timeout', 'expired consume', 'expire
         writeResidentRecord(channel.folder, { ...record, snapshot: atWrite });
       }
       if (outcome.includes('consume') || outcome === 'expired decline') {
-        writeFileSync(join(root, 'ack-steer'), '1');
-        await vi.waitFor(() => expect(existsSync(join(root, 'ack-steer'))).toBe(false));
+        await bufferSteerAck(root);
       }
       if (outcome === 'timeout' || outcome.startsWith('expired')) {
         const record = readResidentRecord(channel.folder)!;

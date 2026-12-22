@@ -548,12 +548,12 @@ function runRpcConnection(setup: RpcConnectionSetup): void {
 
       const id = `piscord-${++commandSequence}`;
       if (steerRequest && resident) {
-        if (!requestResolve)
-          steerRequest.native = {
-            commandId: id,
-            runId: String(command.expectedRunId),
-            deadline: Date.now() + RPC_COMMAND_TIMEOUT_MS,
-          };
+        // Both request-owned and autonomous Pi steers need ACK correlation on restart.
+        steerRequest.native = {
+          commandId: id,
+          runId: String(command.expectedRunId),
+          deadline: Date.now() + RPC_COMMAND_TIMEOUT_MS,
+        };
         // No await between the atomic ownership checkpoint and the guarded write.
         if (!writeCheckpoint()) throw new Error('Cannot persist resident steering ownership');
       }
@@ -869,7 +869,11 @@ function runRpcConnection(setup: RpcConnectionSetup): void {
 
     if (persistent) {
       activeInvocation.nativeRunId = () => {
-        if (pendingSteeringMessages.some((request) => request.cancelRestoredAck)) return null;
+        if (
+          (requestResolve && steeringClosed) ||
+          pendingSteeringMessages.some((request) => request.cancelRestoredAck)
+        )
+          return null;
         return guardedSteer &&
           runActive &&
           !requestResolve &&
@@ -1010,12 +1014,20 @@ function runRpcConnection(setup: RpcConnectionSetup): void {
       checkpointTimer = setTimeout(() => {
         checkpointTimer = undefined;
         if (detaching || finished) return;
-        // A live request owns its steers through settlement. Only hold the
-        // cursor for standalone steering or while the request is settling.
+        // A durable outstanding autonomous command can be rebound on restart.
+        // Don't pin completed deliveries behind its ACK. Request settlement
+        // still needs the previous request snapshot until its steers drain.
+        const durableNativeAck = pendingSteeringMessages.some(
+          (request) =>
+            request.onUnconsumed &&
+            request.rowids?.length &&
+            request.native &&
+            !request.native.accepted,
+        );
         if (
           deliveriesInFlight ||
           consumptionsInFlight ||
-          (!requestResolve && steeringProcessing.size)
+          (!requestResolve && steeringProcessing.size && !durableNativeAck)
         )
           scheduleCheckpoint();
         else writeCheckpoint();
@@ -1068,6 +1080,15 @@ function runRpcConnection(setup: RpcConnectionSetup): void {
           // Rebind only the response listener. The host may already have sent this
           // command to Pi; neither an absent response nor a timeout permits replay.
           const { commandId, deadline } = steer.native;
+          // A restored request must wait for the same ACK/row commit as a
+          // live one, even if agent_settled is first in the replay stream.
+          let finishAck: (() => void) | undefined;
+          if (requestResolve) {
+            const ack = new Promise<void>((resolve) => {
+              finishAck = resolve;
+            });
+            activeInvocation.trackSteering!(ack);
+          }
           const complete = (response?: RpcResponse) => {
             request.cancelRestoredAck?.();
             if (request.consumed || handedOver) return;
@@ -1078,9 +1099,10 @@ function runRpcConnection(setup: RpcConnectionSetup): void {
             if (data?.accepted === true && runActive && currentRunId === steer.native?.runId) {
               request.native!.accepted = true;
             } else {
-              if (data?.accepted === false && data.reason === 'run_not_accepting')
+              if (data?.accepted === false && data.reason === 'run_not_accepting') {
+                if (restore.snapshot?.request) steeringClosed = true;
                 restore.steeringDeclined?.(steer.rowids);
-              else request.onUnconsumed?.();
+              } else restore.steeringUnconsumed?.(steer.rowids);
               removePendingSteering(request);
             }
             scheduleCheckpoint();
@@ -1105,6 +1127,7 @@ function runRpcConnection(setup: RpcConnectionSetup): void {
             clearTimeout(timer);
             pendingCommands.delete(commandId);
             request.cancelRestoredAck = undefined;
+            finishAck?.();
           };
           pendingCommands.set(commandId, {
             resolve: complete,

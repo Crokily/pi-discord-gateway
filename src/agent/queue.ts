@@ -148,7 +148,7 @@ function findResumableResidents(): ResumableResident[] {
     if (!record) continue;
     // A DB commit may precede the next file checkpoint. Never overwrite a
     // terminal row or reapply a previously committed decline.
-    if (record.snapshot && !record.snapshot.request) {
+    if (record.snapshot) {
       record.snapshot.steering = record.snapshot.steering.filter((steer) =>
         steer.rowids.every((id) => getQueuedMessage(id)?.status === 'processing'),
       );
@@ -243,6 +243,10 @@ function poll(): void {
 
 function dispatch(): void {
   for (const jid of channelsWithPending()) {
+    const folder = config.piRpcPersistent && getChannel(jid)?.folder;
+    const nativeRunId = folder && nativeSteeringRunId(folder);
+    // A restored ACK can own the FIFO head even during an ordinary request.
+    if (nativeRunId === null) continue;
     if (activeChannels.has(jid)) {
       dispatchSteeringMessage(jid);
       continue;
@@ -250,9 +254,6 @@ function dispatch(): void {
     // Hold the channel through attachment preparation, the guarded ACK and
     // the row commit even if Pi goes idle between polls.
     if (steeringTasksByChannel.has(jid)) continue;
-    const folder = config.piRpcPersistent && getChannel(jid)?.folder;
-    const nativeRunId = folder && nativeSteeringRunId(folder);
-    if (nativeRunId === null) continue;
     if (nativeRunId) {
       dispatchSteeringMessage(jid, nativeRunId);
       continue;
@@ -754,6 +755,14 @@ async function processMessage(
           ...requestOptions,
           connectionDelivery: connectionDeliveryFor(jid),
           steeringConsumed: (rowids) => markSteeringRowsConsumed(jid, rowids),
+          steeringUnconsumed: failNativeSteeringRows,
+          steeringDeclined: (rowids) => {
+            if (!taskResourcesAvailable) return;
+            // The request finalizer must not fail these definitely unsent rows.
+            const accepted = acceptedSteeringRows.get(jid);
+            for (const id of rowids) accepted?.delete(id);
+            requeueMessages(rowids);
+          },
         })
       : await invokeAgent(channel.folder, prompt, requestOptions);
 
