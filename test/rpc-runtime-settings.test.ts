@@ -43,7 +43,7 @@ function fixture() {
   writeFileSync(
     bin,
     `#!/usr/bin/env node
-import { appendFileSync, existsSync, writeFileSync, unlinkSync } from 'node:fs';
+import { appendFileSync, existsSync, writeFileSync, unlinkSync, readFileSync } from 'node:fs';
 import { spawn } from 'node:child_process';
 import { join } from 'node:path';
 const root = ${JSON.stringify(root)};
@@ -110,6 +110,7 @@ async function handle(c) {
    const child=spawn(process.execPath,['-e', 'setTimeout(()=>{},250)']);
    child.on('exit',code=>{writeFileSync(file('child-exit'),String(code)); send({type:'agent_start',runId:'child-result'}); finish('child-result','child complete');});
   }
+  if(model.provider==='hermit-shell') { finish(runId,thinkingLevel+'/'+readFileSync(process.env.PIDG_THINKING_FILE,'utf8')); return; }
   finish(runId,model.id+'/'+thinkingLevel); return;
  }
  ack(c,{});
@@ -570,4 +571,29 @@ it('preserves the real queue across settings busy and guarded prompt refusal, wi
     await stopProcessingLoop({ timeoutMs: 100 });
     reader.close();
   }
+});
+
+it('updates Hermit intent during a retained request even without a Pi level change', async () => {
+  const f = fixture();
+  f.set({ model: 'hermit-shell/claude-opus-5-6', thinking: undefined });
+  expect((await invokeAgent('channel', 'first', f.options)).text).toBe('medium/unset');
+  const held = invokeAgent('channel', 'hold', f.options);
+  await vi.waitFor(() => expect(f.accepted()).toHaveLength(2));
+  f.set({ thinking: 'medium' });
+  await vi.waitFor(() =>
+    expect(getResidentSettingsStatus('channel')).toContain(
+      'Applied: hermit-shell/claude-opus-5-6 / medium',
+    ),
+  );
+  f.touch('release-parent');
+  expect((await held).text).toBe('medium/medium');
+  for (const [thinking, expected] of [
+    [undefined, 'medium/unset'],
+    ['max', 'max/max'],
+    ['off', 'medium/unset'],
+  ] as const) {
+    f.set({ thinking });
+    expect((await invokeAgent('channel', 'next', f.options)).text).toBe(expected);
+  }
+  expect(new Set(f.accepted().map((row) => row.pid)).size).toBe(1);
 });

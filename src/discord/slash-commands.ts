@@ -1,3 +1,4 @@
+import { hermitLevels } from '../agent/hermit-thinking.js';
 import {
   ChannelType,
   DiscordAPIError,
@@ -29,6 +30,7 @@ import {
   cancelChannelWebhookProvisioning,
   claimChannelWebhookProvisioningReconciliation,
   clearChannelModelOverride,
+  clearChannelThinkingOverride,
   clearPendingMessages,
   completeDefinitiveChannelWebhookCreateRejection,
   completeChannelWebhookProvisioningReconciliation,
@@ -62,6 +64,7 @@ import {
   resolveModelReference,
   resolveThinkingForModel,
   toModelChoiceName,
+  thinkingChoices,
 } from '../agent/model-catalog.js';
 import {
   buildThinkingAdjustmentMessage,
@@ -122,14 +125,7 @@ const PI_COMMAND = new SlashCommandBuilder()
           .setName('level')
           .setDescription('Thinking level')
           .setRequired(true)
-          .addChoices(
-            { name: 'off', value: 'off' },
-            { name: 'minimal', value: 'minimal' },
-            { name: 'low', value: 'low' },
-            { name: 'medium', value: 'medium' },
-            { name: 'high', value: 'high' },
-            { name: 'xhigh', value: 'xhigh' },
-          ),
+          .setAutocomplete(true),
       ),
   )
   .addSubcommand((sub) =>
@@ -235,8 +231,10 @@ function scheduleCatalogRefresh(cwd: string): void {
 
 export async function handleAutocomplete(interaction: AutocompleteInteraction): Promise<void> {
   if (interaction.commandName !== 'pi') return;
-  if (interaction.options.getSubcommand() !== 'model') return;
-  if (interaction.options.getFocused(true).name !== 'model') return;
+  const sub = interaction.options.getSubcommand();
+  if (sub !== 'model' && sub !== 'thinking') return;
+  if (interaction.options.getFocused(true).name !== (sub === 'thinking' ? 'level' : 'model'))
+    return;
 
   const channel = getChannel(`dc:${interaction.channelId}`);
   if (!channel) {
@@ -252,6 +250,17 @@ export async function handleAutocomplete(interaction: AutocompleteInteraction): 
   }
 
   const focused = interaction.options.getFocused();
+  if (sub === 'thinking') {
+    const { modelInfo, rawModelRef } = computeEffectiveChannelSettings(channel);
+    const levels = rawModelRef && !modelInfo ? [] : thinkingChoices(modelInfo);
+    await respondToAutocomplete(
+      interaction,
+      [...levels, 'default']
+        .filter((value) => value.startsWith(focused.toLowerCase()))
+        .map((value) => ({ name: value, value })),
+    );
+    return;
+  }
   const models = await autocompleteModels(focused, 25, { allowStale: true, cwd });
   const matches = models.map((model) => ({
     name: toModelChoiceName(model),
@@ -1025,6 +1034,21 @@ async function handleStatus(interaction: ChatInputCommandInteraction): Promise<v
   });
 }
 
+async function rejectIncompatibleModel(
+  interaction: ChatInputCommandInteraction,
+  channel: RegisteredChannel,
+  ref: string,
+) {
+  const level = channel.thinkingOverride || config.piThinking;
+  const levels = hermitLevels(ref);
+  if (!level || (levels ? levels.includes(getDesiredThinkingLevel(channel)) : level !== 'max'))
+    return false;
+  await interaction.editReply({
+    content: `${ref} does not support ${level}. Choose a compatible thinking level or default first.`,
+  });
+  return true;
+}
+
 async function handleModelSet(interaction: ChatInputCommandInteraction): Promise<void> {
   await awaitChatCommandAck(interaction);
   const channel = ensureManagedChannel(interaction);
@@ -1044,6 +1068,7 @@ async function handleModelSet(interaction: ChatInputCommandInteraction): Promise
     return;
   }
 
+  if (await rejectIncompatibleModel(interaction, channel, selectedModel.ref)) return;
   setChannelModelOverride(channel.jid, selectedModel.ref);
 
   // Re-read channel to use the persisted override in status/effective computation.
@@ -1085,7 +1110,9 @@ async function handleModelReset(interaction: ChatInputCommandInteraction): Promi
   if (config.piModel) {
     const cwd = channel.cwdOverride || config.piCwd;
     const models = await refreshModelCatalog({ forceRefresh: true, requireSuccess: true, cwd });
-    if (!resolveModelReference(config.piModel, models)) {
+    const target = resolveModelReference(config.piModel, models);
+    if (target && (await rejectIncompatibleModel(interaction, channel, target.ref))) return;
+    if (!target) {
       await interaction.editReply({
         content: 'Cannot verify the default model; reset was not saved.',
       });
@@ -1126,6 +1153,14 @@ async function handleThinkingSet(interaction: ChatInputCommandInteraction): Prom
   }
 
   const rawLevel = interaction.options.getString('level', true);
+  if (rawLevel === 'default') {
+    clearChannelThinkingOverride(channel.jid);
+    refreshResidentSettings(channel.folder);
+    await interaction.editReply({
+      content: 'Thinking override cleared; using the configured default.',
+    });
+    return;
+  }
   if (!isThinkingLevel(rawLevel)) {
     await replyToChatCommand(interaction, `Invalid thinking level: ${rawLevel}`);
     return;
@@ -1143,6 +1178,15 @@ async function handleThinkingSet(interaction: ChatInputCommandInteraction): Prom
     }
   }
   const effective = computeEffectiveChannelSettings(channel);
+  if (
+    (rawLevel === 'max' || hermitLevels(effective.modelInfo?.ref || '')) &&
+    !thinkingChoices(effective.modelInfo).includes(rawLevel)
+  ) {
+    await interaction.editReply({
+      content: `Unsupported thinking level for ${effective.displayModel}: ${rawLevel}. Not saved.`,
+    });
+    return;
+  }
   const resolution = resolveThinkingForModel(effective.modelInfo, rawLevel);
 
   setChannelThinkingOverride(channel.jid, resolution.effective);

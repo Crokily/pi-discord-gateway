@@ -104,7 +104,7 @@ The gateway registers a global `/pi` command on Discord:
 | `/pi status`        | Show model, thinking, working directory, session info, token usage                      |
 | `/pi model`         | Set the channel's model (autocomplete from pi's available models)                       |
 | `/pi reset-model`   | Clear the channel's model override                                                      |
-| `/pi thinking`      | Set thinking level: off / minimal / low / medium / high / xhigh                         |
+| `/pi thinking`      | Set model-specific thinking (through max); default clears the override                  |
 | `/pi new`           | Start a fresh session for this channel                                                  |
 | `/pi stop`          | Abort the current task and clear queued messages                                        |
 | `/pi reload`        | End this channel's Pi after its current work; next message uses the configured `PI_BIN` |

@@ -1,3 +1,4 @@
+import { hermitLevels } from './hermit-thinking.js';
 /**
  * Message processing loop.
  *
@@ -710,6 +711,24 @@ async function processMessage(
     }
     const effective = computeEffectiveChannelSettings(channel);
 
+    const levels = hermitLevels(effective.modelInfo?.ref || effective.rawModelRef);
+    if (
+      !resume &&
+      levels &&
+      effective.hasManagedThinking &&
+      !levels.includes(effective.requestedThinking)
+    ) {
+      const legacyOff = effective.requestedThinking === 'off' && levels.length > 0;
+      await sendResponse(
+        jid,
+        `⚠️ ${effective.displayModel} does not support ${effective.requestedThinking}. ${legacyOff ? 'Using the model default.' : 'Choose another /pi thinking level.'}`,
+        signal,
+      );
+      if (!legacyOff) {
+        markMessageFailed(rowid);
+        return;
+      }
+    }
     let lastAttemptedText = resume?.state.lastAttemptedText ?? '';
     let lastDeliverySucceeded = resume?.state.lastDeliverySucceeded ?? false;
     let hadLiveDeliveryFailure = resume?.state.hadLiveDeliveryFailure ?? false;

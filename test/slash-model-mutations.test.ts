@@ -15,7 +15,7 @@ const previous = {
   piModel: config.piModel,
   piExtraFlags: config.piExtraFlags,
 };
-const modelTable = `provider model context max-out thinking images\ntest plain 128K 16K no no\ntest reason 128K 16K yes no\n`;
+const modelTable = `provider model context max-out thinking images\ntest plain 128K 16K no no\ntest reason 128K 16K yes no\nhermit-shell claude-opus-5-6 128K 16K yes no\nhermit-shell claude-opus-4-5 128K 16K yes no\n`;
 
 beforeAll(() => {
   const script = join(root, 'fake-pi.sh');
@@ -135,4 +135,48 @@ describe('model mutations after a shared early ACK', () => {
       rmSync(join(root, 'fail'));
     }
   });
+});
+
+it('saves explicit Hermit medium and max, rejects unsupported mutations, and clears intent', async () => {
+  const id = 'hermit';
+  const ref = 'hermit-shell/claude-opus-5-6';
+  const cwd = channel(id, ref, '');
+  await refreshModelCatalog({ cwd, forceRefresh: true });
+  const respond = vi.fn().mockResolvedValue(undefined);
+  await handleInteraction({
+    ...command('thinking', id).interaction,
+    isAutocomplete: () => true,
+    options: {
+      getSubcommand: () => 'thinking',
+      getFocused: (full: boolean) => (full ? { name: 'level' } : ''),
+    },
+    respond,
+  } as any);
+  expect(respond.mock.calls[0][0].map((item: { value: string }) => item.value)).toEqual([
+    'low',
+    'medium',
+    'high',
+    'xhigh',
+    'max',
+    'default',
+  ]);
+  for (const [level, saved] of [
+    ['medium', 'medium'],
+    ['off', 'medium'],
+    ['minimal', 'medium'],
+    ['max', 'max'],
+    ['default', ''],
+  ]) {
+    const { interaction, editReply } = command('thinking', id, level);
+    await handleInteraction(interaction as any);
+    expect(getChannel('dc:hermit')?.thinkingOverride).toBe(saved);
+    if (level === 'off' || level === 'minimal')
+      expect(editReply.mock.calls[0][0].content).toContain('Unsupported');
+    if (level === 'max') {
+      await handleInteraction(
+        command('model', id, 'hermit-shell/claude-opus-4-5').interaction as any,
+      );
+      expect(getChannel('dc:hermit')?.modelOverride).toBe(ref);
+    }
+  }
 });

@@ -2,6 +2,7 @@
 export interface RuntimeSettings {
   model?: string;
   thinking?: string;
+  hermitIntent?: string;
   processIdentity: string;
 }
 
@@ -43,9 +44,10 @@ export class RuntimeSettingsReconciler {
     private readonly desired: () => RuntimeSettings,
     private readonly send: (command: Record<string, unknown>) => Promise<SettingsRpcResponse>,
     private readonly isCurrent: () => boolean,
+    private readonly onApplied?: (settings: RuntimeSettings) => void,
   ) {
     this.lastManaged = launched;
-    this.applied = `${launched.model || '(default)'} / ${launched.thinking || '(default)'}`;
+    this.applied = `${launched.model || '(default)'} / ${launched.hermitIntent === 'unset' ? '(default)' : launched.thinking || '(default)'}`;
     this.managedModel = Boolean(launched.model);
     this.managedThinking = Boolean(launched.thinking);
   }
@@ -105,6 +107,8 @@ export class RuntimeSettingsReconciler {
   }
 
   private ready(desired: RuntimeSettings, revision: number): SettingsAdmission {
+    this.onApplied?.(desired);
+    if (desired.hermitIntent === 'unset') this.applied = `${desired.model} / (default)`;
     this.lastManaged = desired;
     this.status = `Applied: ${this.applied}`;
     this.unapplied = undefined;
@@ -139,6 +143,7 @@ export class RuntimeSettingsReconciler {
       if (JSON.stringify(desired) !== JSON.stringify(this.launched)) {
         return this.pending('Pi update required for guarded runtime settings');
       }
+      this.onApplied?.(desired);
       this.status = 'Launch settings unchanged (runtime verification requires Pi update)';
       this.unapplied = undefined;
       return { ready: true };

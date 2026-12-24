@@ -3,6 +3,7 @@ import { SettingsManager } from '@earendil-works/pi-coding-agent';
 import { minimatch } from 'minimatch';
 import { config, currentPiBin } from '../config.js';
 import { THINKING_LEVELS, type ThinkingLevel } from '../types.js';
+import { hermitLevels } from './hermit-thinking.js';
 import { resolvePiSpawn } from './pi-spawn.js';
 
 const CACHE_TTL_MS = 30_000;
@@ -181,6 +182,18 @@ export function isThinkingLevel(value: string): value is ThinkingLevel {
   return (THINKING_LEVELS as readonly string[]).includes(value);
 }
 
+export function thinkingChoices(model?: AvailableModelInfo): readonly ThinkingLevel[] {
+  const levels = model && hermitLevels(model.ref);
+  if (levels) return model.reasoning ? levels : [];
+  return THINKING_LEVELS.filter(
+    (level) =>
+      level !== 'max' &&
+      (!model ||
+        level === 'off' ||
+        (model.reasoning && (level !== 'xhigh' || model.supportsXhigh))),
+  );
+}
+
 export interface ThinkingResolution {
   requested: ThinkingLevel;
   effective: ThinkingLevel;
@@ -192,7 +205,7 @@ export function resolveThinkingForModel(
   model: AvailableModelInfo | undefined,
   desired: ThinkingLevel,
 ): ThinkingResolution {
-  if (!model) {
+  if (!model || hermitLevels(model.ref)) {
     return { requested: desired, effective: desired, adjusted: false };
   }
 
@@ -299,9 +312,7 @@ function stripThinkingLevel(pattern: string): string {
   if (colonIndex === -1) return pattern;
 
   const suffix = pattern.slice(colonIndex + 1);
-  return [...THINKING_LEVELS, 'max'].includes(suffix as ThinkingLevel | 'max')
-    ? pattern.slice(0, colonIndex)
-    : pattern;
+  return isThinkingLevel(suffix) ? pattern.slice(0, colonIndex) : pattern;
 }
 
 function hasGlobCharacters(pattern: string): boolean {

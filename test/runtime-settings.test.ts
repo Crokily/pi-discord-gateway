@@ -216,3 +216,32 @@ describe('guarded runtime settings admission', () => {
     expect(await f.reconciler.reconcile()).toEqual({ ready: false, reason: 'session unavailable' });
   });
 });
+
+it('publishes intent even when Pi already reports medium on reconnect or reset', async () => {
+  const applied: string[] = [];
+  const desired = {
+    ...initial,
+    model: 'hermit-shell/claude-opus-5-6',
+    thinking: 'medium',
+    hermitIntent: 'unset',
+  };
+  const reconciler = new RuntimeSettingsReconciler(
+    { ...desired },
+    () => desired,
+    async () => ({
+      success: true,
+      data: {
+        ...state,
+        model: { provider: 'hermit-shell', id: 'claude-opus-5-6' },
+        thinkingLevel: 'medium',
+      },
+    }),
+    () => true,
+    (settings) => applied.push(settings.hermitIntent!),
+  );
+  for (const intent of ['unset', 'medium', 'unset']) {
+    desired.hermitIntent = intent;
+    expect((await reconciler.reconcile()).ready).toBe(true);
+  }
+  expect(applied).toEqual(['unset', 'medium', 'unset']);
+});

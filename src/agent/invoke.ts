@@ -1,3 +1,4 @@
+import { hermitLevels, publishThinking } from './hermit-thinking.js';
 import { spawn } from 'node:child_process';
 import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync } from 'node:fs';
 import { tmpdir } from 'node:os';
@@ -151,9 +152,14 @@ export function getResidentSettingsStatus(channelFolder: string): string {
 }
 
 function runtimeSettings(channelFolder: string, settings?: DesiredAgentSettings): RuntimeSettings {
+  const model = settings?.model || config.piModel || undefined;
+  const thinking = settings?.thinking || config.piThinking || undefined;
+  const levels = model && hermitLevels(model);
+  const hermit = levels && levels.length;
+  const intent = hermit && thinking === 'off' && !levels.includes('off') ? undefined : thinking;
   return {
-    model: settings?.model || config.piModel || undefined,
-    thinking: settings?.thinking || config.piThinking || undefined,
+    model,
+    ...(hermit ? { hermitIntent: intent ?? 'unset', thinking: intent ?? 'medium' } : { thinking }),
     // PI_BIN is not part of the identity: a new binary applies at the next Pi start.
     processIdentity: JSON.stringify([
       resolveChannelSessionDir(channelFolder),
@@ -391,7 +397,12 @@ export async function invokeAgent(
 
   return new Promise<AgentResult>((resolve) => {
     const supervisorTempRoot = mkdtempSync(join(tmpdir(), 'piscord-subagents-'));
-    const env = { ...process.env, PI_SUBAGENTS_TEMP_ROOT: supervisorTempRoot };
+    publishThinking(supervisorTempRoot, launchedSettings.hermitIntent ?? launchedSettings.thinking);
+    const env = {
+      ...process.env,
+      PI_SUBAGENTS_TEMP_ROOT: supervisorTempRoot,
+      PIDG_THINKING_FILE: join(supervisorTempRoot, 'thinking-level'),
+    };
     const proc: PiRpcProcess = isResidentMode()
       ? startResidentPi({
           channelFolder,
@@ -731,6 +742,7 @@ function runRpcConnection(setup: RpcConnectionSetup): void {
       sendCommand,
       () =>
         !activeInvocation.closing && activeRpcInvocations.get(channelFolder) === activeInvocation,
+      (applied) => publishThinking(supervisorTempRoot, applied.hermitIntent ?? applied.thinking),
     );
 
     const stop = (): Promise<void> => {
